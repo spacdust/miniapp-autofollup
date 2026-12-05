@@ -1,0 +1,74 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import cors from "cors";
+import express from "express";
+import { Server as SocketIOServer } from "socket.io";
+import { createApiRouter } from "./api/routes.js";
+import { env } from "./config/env.js";
+import { initDb } from "./database/db.js";
+import { logger } from "./utils/logger.js";
+import { getAllWaStates, startAllAccounts } from "./whatsapp/client.js";
+import { startFollowUpScheduler } from "./whatsapp/followUpScheduler.js";
+
+async function bootstrap(): Promise<void> {
+  initDb();
+
+  const app = express();
+  app.use(
+    cors({
+      origin: env.nodeEnv === "production" ? true : env.clientOrigin,
+      credentials: true,
+    })
+  );
+  app.use(express.json({ limit: "12mb" }));
+
+  const uploadsDir = path.join(env.rootDir, "data", "uploads");
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  app.use("/api/uploads", express.static(uploadsDir));
+
+  const server = http.createServer(app);
+  const io = new SocketIOServer(server, {
+    cors: {
+      origin: env.nodeEnv === "production" ? true : env.clientOrigin,
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    },
+  });
+
+  io.on("connection", (socket) => {
+    const states = getAllWaStates();
+    for (const wa of Object.values(states)) {
+      socket.emit("wa:status", {
+        accountId: wa.accountId,
+        status: wa.status,
+        phone: wa.phone,
+        name: wa.name,
+      });
+      if (wa.status === "qr" && wa.qr) {
+        socket.emit("wa:qr", { accountId: wa.accountId, qr: wa.qr });
+      }
+    }
+  });
+
+  app.use("/api", createApiRouter(io));
+
+  const clientDist = path.join(env.rootDir, "client", "dist");
+  if (fs.existsSync(clientDist)) {
+    app.use(express.static(clientDist));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(clientDist, "index.html"));
+    });
+  }
+
+  server.listen(env.port, () => {
+    logger.info({ port: env.port }, "AutoFollowUp Multi-Account server running");
+  });
+
+  await startAllAccounts(io);
+  startFollowUpScheduler(io);
+}
+
+bootstrap().catch((err) => {
+  logger.error({ err }, "Fatal startup error");
+  process.exit(1);
+});

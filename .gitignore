@@ -1,0 +1,23 @@
+# Dependencies & build
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Private runtime data (SQLite DB, WA auth sessions, uploaded images)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
