@@ -7,6 +7,8 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  jidNormalizedUser,
+  proto,
   useMultiFileAuthState,
   type WAMessage,
   type WASocket,
@@ -46,6 +48,7 @@ interface AccountRuntime {
   connectedAtMs: number;
   pendingSnapshotBuffer: Array<{ chatKeys: string[]; labelId: string }> | null;
   pendingAssociationTasks: Set<Promise<void>>;
+  requestedSyncKeys: Map<string, number>;
   state: WaStateSnapshot;
 }
 
@@ -71,6 +74,7 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
       connectedAtMs: 0,
       pendingSnapshotBuffer: null,
       pendingAssociationTasks: new Set<Promise<void>>(),
+      requestedSyncKeys: new Map<string, number>(),
       state: {
         accountId,
         status: "disconnected",
@@ -286,6 +290,87 @@ async function handleUpsertMessages(
   }
 }
 
+async function requestMissingAppStateKey(rt: AccountRuntime, base64Key: string): Promise<void> {
+  if (!rt.sock || rt.state.status !== "connected") return;
+  const meId = rt.sock.authState?.creds?.me?.id;
+  if (!meId) return;
+
+  const now = Date.now();
+  const lastRequested = rt.requestedSyncKeys.get(base64Key) ?? 0;
+  if (now - lastRequested < 15_000) return;
+  rt.requestedSyncKeys.set(base64Key, now);
+
+  try {
+    const keyBytes = Buffer.from(base64Key, "base64");
+    await rt.sock.relayMessage(
+      jidNormalizedUser(meId),
+      {
+        protocolMessage: {
+          type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
+          appStateSyncKeyRequest: {
+            keyIds: [{ keyId: keyBytes }],
+          },
+        },
+      },
+      {
+        additionalAttributes: {
+          category: "peer",
+          push_priority: "high_force",
+        },
+        additionalNodes: [
+          {
+            tag: "meta",
+            attrs: { appdata: "default" },
+          },
+        ],
+      }
+    );
+    logger.info(
+      { accountId: rt.accountId, keyId: base64Key },
+      "Requested missing app-state sync key from primary device"
+    );
+  } catch (err) {
+    logger.debug({ err, accountId: rt.accountId, keyId: base64Key }, "Failed to request app-state key");
+  }
+}
+
+function createBaileysLogger(rt: AccountRuntime, base = pino({ level: "warn" })): pino.Logger {
+  const inspectLogArgs = (args: unknown[]) => {
+    for (const arg of args) {
+      const text =
+        typeof arg === "string"
+          ? arg
+          : arg && typeof arg === "object"
+            ? JSON.stringify(arg)
+            : "";
+      if (!text) continue;
+      const matches = text.matchAll(/failed to find key \\?"([A-Za-z0-9+/=]+)\\?"/g);
+      for (const m of matches) {
+        if (m[1]) {
+          void requestMissingAppStateKey(rt, m[1]);
+        }
+      }
+    }
+  };
+
+  return new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === "warn" || prop === "error") {
+        return (...args: unknown[]) => {
+          inspectLogArgs(args);
+          return (target[prop] as (...a: unknown[]) => void).apply(target, args);
+        };
+      }
+      if (prop === "child") {
+        return (bindings: pino.Bindings, options?: pino.ChildLoggerOptions) => {
+          return createBaileysLogger(rt, target.child(bindings, options));
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
 async function resolveWaVersion(): Promise<[number, number, number]> {
   try {
     const res = await fetchLatestBaileysVersion();
@@ -333,7 +418,7 @@ export async function startWhatsAppForAccount(
       version,
       auth: authState,
       browser: Browsers.appropriate("Chrome"),
-      logger: pino({ level: "warn" }),
+      logger: createBaileysLogger(rt),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: true,
