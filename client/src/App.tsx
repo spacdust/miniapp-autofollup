@@ -142,6 +142,7 @@ export function App() {
       status: WaState["status"];
       phone: string | null;
       name: string | null;
+      labelsWarning?: string | null;
     }) => {
       setAccounts((prev) =>
         prev.map((a) =>
@@ -153,6 +154,7 @@ export function App() {
                   status: data.status,
                   phone: data.phone,
                   name: data.name,
+                  labelsWarning: data.labelsWarning ?? null,
                   qr: data.status === "qr" ? a.wa.qr : null,
                 },
               }
@@ -169,6 +171,7 @@ export function App() {
                   status: data.status,
                   phone: data.phone,
                   name: data.name,
+                  labelsWarning: data.labelsWarning ?? null,
                   qr: data.status === "qr" ? prev.wa.qr : null,
                 },
               }

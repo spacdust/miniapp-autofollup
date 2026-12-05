@@ -6,6 +6,7 @@ export interface WaState {
   qr: string | null;
   phone: string | null;
   name: string | null;
+  labelsWarning?: string | null;
 }
 
 export interface Account {

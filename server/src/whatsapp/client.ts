@@ -27,6 +27,7 @@ export interface WaStateSnapshot {
   qr: string | null;
   phone: string | null;
   name: string | null;
+  labelsWarning?: string | null;
 }
 
 interface AccountRuntime {
@@ -39,6 +40,7 @@ interface AccountRuntime {
   consecutive405Count: number;
   sentByBotIds: Set<string>;
   lastIncrementalSyncMs: number;
+  lastSyncFailureMs: number;
   incrementalSyncPromise: Promise<boolean> | null;
   hasSyncedLabelsSinceConnect: boolean;
   connectedAtMs: number;
@@ -63,6 +65,7 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
       consecutive405Count: 0,
       sentByBotIds: new Set<string>(),
       lastIncrementalSyncMs: 0,
+      lastSyncFailureMs: 0,
       incrementalSyncPromise: null,
       hasSyncedLabelsSinceConnect: false,
       connectedAtMs: 0,
@@ -74,6 +77,7 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
         qr: null,
         phone: null,
         name: null,
+        labelsWarning: null,
       },
     };
     runtimes.set(accountId, rt);
@@ -329,10 +333,10 @@ export async function startWhatsAppForAccount(
       version,
       auth: authState,
       browser: Browsers.appropriate("Chrome"),
-      logger: pino({ level: "silent" }),
+      logger: pino({ level: "warn" }),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
-      syncFullHistory: false,
+      syncFullHistory: true,
     });
 
     rt.sock = socket;
@@ -343,6 +347,7 @@ export async function startWhatsAppForAccount(
         rt.state.status === "connected" &&
         !rt.hasSyncedLabelsSinceConnect
       ) {
+        rt.lastSyncFailureMs = 0;
         logger.info({ accountId }, "App state sync key / counter updated — syncing WA labels");
         void syncLatestLabelsIncremental(accountId, true).catch((err) => {
           logger.debug({ err, accountId }, "Post-creds label sync failed");
@@ -352,6 +357,7 @@ export async function startWhatsAppForAccount(
 
     socket.ev.on("messaging-history.set", () => {
       if (rt.state.status === "connected" && !rt.hasSyncedLabelsSinceConnect) {
+        rt.lastSyncFailureMs = 0;
         void syncLatestLabelsIncremental(accountId, true).catch((err) => {
           logger.debug({ err, accountId }, "Post-history label sync failed");
         });
@@ -371,6 +377,8 @@ export async function startWhatsAppForAccount(
         rt.reconnectAttempts = 0;
         rt.consecutive405Count = 0;
         rt.hasSyncedLabelsSinceConnect = false;
+        rt.lastSyncFailureMs = 0;
+        rt.state.labelsWarning = null;
         rt.connectedAtMs = Date.now();
         rt.state.status = "connected";
         rt.state.qr = null;
@@ -422,6 +430,8 @@ export async function startWhatsAppForAccount(
         rt.state.status = "disconnected";
         rt.connectedAtMs = 0;
         rt.hasSyncedLabelsSinceConnect = false;
+        rt.lastSyncFailureMs = 0;
+        rt.state.labelsWarning = null;
         rt.state.qr = null;
         rt.state.phone = null;
         rt.state.name = null;
@@ -618,11 +628,17 @@ export async function syncLatestLabelsIncremental(
 
   if (!rt.sock.authState?.creds?.myAppStateKeyId) {
     logger.debug({ accountId }, "Waiting for myAppStateKeyId before syncing WA labels");
+    rt.state.labelsWarning =
+      "Menunggu kunci sinkronisasi label dari HP utama. Pastikan WhatsApp di HP utama aktif.";
+    emitState(rt);
     return false;
   }
 
   if (rt.incrementalSyncPromise) {
     return rt.incrementalSyncPromise;
+  }
+  if (!rt.hasSyncedLabelsSinceConnect && rt.lastSyncFailureMs > 0 && Date.now() - rt.lastSyncFailureMs < 25_000) {
+    return false;
   }
   if (!force && rt.hasSyncedLabelsSinceConnect && Date.now() - rt.lastIncrementalSyncMs < 3000) {
     return true;
@@ -657,6 +673,10 @@ export async function syncLatestLabelsIncremental(
       if (rt.authKeys && buffer.length === 0) {
         const versionCheck = await rt.authKeys.get("app-state-sync-version", ["regular"]);
         if (!versionCheck?.regular) {
+          rt.lastSyncFailureMs = Date.now();
+          rt.state.labelsWarning =
+            "Kunci label WhatsApp dari HP utama belum lengkap/terblokir, sehingga kontak ditahan di Pending agar tidak bocor. Buka WhatsApp di HP utama atau klik Putuskan lalu scan ulang QR.";
+          emitState(rt);
           logger.warn(
             { accountId },
             "WA 'regular' app-state collection did not produce a sync version (key missing/blocked) — keeping leads pending"
@@ -682,7 +702,12 @@ export async function syncLatestLabelsIncremental(
         }
       }
       rt.lastIncrementalSyncMs = Date.now();
+      rt.lastSyncFailureMs = 0;
       rt.hasSyncedLabelsSinceConnect = true;
+      if (rt.state.labelsWarning) {
+        rt.state.labelsWarning = null;
+        emitState(rt);
+      }
       return true;
     } catch (err) {
       logger.debug({ err, accountId }, "Live label snapshot sync failed");

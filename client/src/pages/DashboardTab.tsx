@@ -329,6 +329,22 @@ export function DashboardTab({
 
   return (
     <div className="space-y-4">
+      {overview?.wa.labelsWarning && (
+        <div className="flex flex-col gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <span className="font-semibold">Sinkronisasi Label Tertahan: </span>
+            {overview.wa.labelsWarning}
+          </div>
+          <button
+            type="button"
+            onClick={onGoToSettings}
+            className="btn-tactile shrink-0 rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold text-amber-900 hover:bg-amber-100"
+          >
+            Buka Koneksi WA
+          </button>
+        </div>
+      )}
+
       {/* Toolbar */}
       <div className="space-y-3 rounded-2xl border border-zinc-200/80 bg-white p-4 shadow-xs">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
