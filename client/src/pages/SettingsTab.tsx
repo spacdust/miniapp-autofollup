@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { CheckCircle2, Copy, RefreshCw, Save, Sliders, Smartphone, Trash2, WifiOff } from "lucide-react";
+import { Check, CheckCircle2, Copy, KeyRound, QrCode, RefreshCw, Save, Sliders, Smartphone, Trash2, WifiOff } from "lucide-react";
 import { api } from "../services/api";
 import type { Account, WaState } from "../types";
 
@@ -48,6 +48,10 @@ export function SettingsTab({
     otherAccounts[0] ? String(otherAccounts[0].id) : ""
   );
   const [copying, setCopying] = useState(false);
+  const [loginMethod, setLoginMethod] = useState<"qr" | "pairing">("qr");
+  const [pairingPhone, setPairingPhone] = useState("");
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
 
   useEffect(() => {
     setName(account.name);
@@ -187,13 +191,126 @@ export function SettingsTab({
             </div>
           )}
 
-          {wa.status === "qr" && wa.qr && (
-            <div className="flex flex-col items-center gap-3 rounded-2xl border border-zinc-200 bg-white p-6">
-              <QRCodeSVG value={wa.qr} size={210} />
-              <p className="max-w-xs text-center text-xs leading-relaxed text-zinc-500">
-                Buka WhatsApp di HP → <strong>Perangkat Tertaut</strong> →{" "}
-                <strong>Tautkan Perangkat</strong> → Scan QR di atas.
-              </p>
+          {wa.status !== "connected" && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 rounded-xl border border-zinc-200 bg-zinc-100/80 p-1 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setLoginMethod("qr")}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 transition ${
+                    loginMethod === "qr"
+                      ? "bg-white text-zinc-900 shadow-xs"
+                      : "text-zinc-600 hover:text-zinc-900"
+                  }`}
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  Scan QR
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLoginMethod("pairing")}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 transition ${
+                    loginMethod === "pairing"
+                      ? "bg-white text-zinc-900 shadow-xs"
+                      : "text-zinc-600 hover:text-zinc-900"
+                  }`}
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Kode Pairing (No. HP)
+                </button>
+              </div>
+
+              {loginMethod === "qr" ? (
+                wa.status === "qr" &&
+                wa.qr && (
+                  <div className="flex flex-col items-center gap-3 rounded-2xl border border-zinc-200 bg-white p-6">
+                    <QRCodeSVG value={wa.qr} size={210} />
+                    <p className="max-w-xs text-center text-xs leading-relaxed text-zinc-500">
+                      Buka WhatsApp di HP → <strong>Perangkat Tertaut</strong> →{" "}
+                      <strong>Tautkan Perangkat</strong> → Scan QR di atas.
+                    </p>
+                  </div>
+                )
+              ) : (
+                <div className="space-y-3 rounded-2xl border border-zinc-200 bg-zinc-50/70 p-4">
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!pairingPhone.trim()) return;
+                      setPairingBusy(true);
+                      try {
+                        await api.requestPairingCode(account.id, pairingPhone.trim());
+                        onNotify("Kode pairing dibuat! Masukkan ke WhatsApp di HP.");
+                        onSaved();
+                      } catch (err) {
+                        onNotify(
+                          err instanceof Error ? err.message : "Gagal membuat kode pairing",
+                          "err"
+                        );
+                      } finally {
+                        setPairingBusy(false);
+                      }
+                    }}
+                    className="flex flex-col gap-2 sm:flex-row"
+                  >
+                    <input
+                      type="text"
+                      required
+                      placeholder="081234567890 atau 6281234567890"
+                      value={pairingPhone}
+                      onChange={(e) => setPairingPhone(e.target.value)}
+                      className="font-mono-num min-w-0 flex-1 rounded-xl border border-zinc-300 bg-white px-3 py-2 text-sm focus:border-emerald-600 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={pairingBusy || !pairingPhone.trim()}
+                      className="btn-tactile inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      <KeyRound className="h-4 w-4" />
+                      {pairingBusy ? "Memproses..." : "Minta Kode"}
+                    </button>
+                  </form>
+
+                  {wa.pairingCode && (
+                    <div className="flex flex-col items-center gap-2 rounded-xl border border-emerald-200 bg-white p-4 text-center">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Kode Pairing WhatsApp
+                      </div>
+                      <div className="font-mono-num text-2xl font-bold tracking-[0.2em] text-emerald-700">
+                        {wa.pairingCode.length === 8
+                          ? `${wa.pairingCode.slice(0, 4)}-${wa.pairingCode.slice(4)}`
+                          : wa.pairingCode}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(wa.pairingCode ?? "");
+                          setCopiedCode(true);
+                          setTimeout(() => setCopiedCode(false), 2000);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100"
+                      >
+                        {copiedCode ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-600" />
+                            Tersalin
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            Salin Kode
+                          </>
+                        )}
+                      </button>
+                      <p className="max-w-xs text-xs leading-relaxed text-zinc-500">
+                        Buka WhatsApp di HP → <strong>Perangkat Tertaut</strong> →{" "}
+                        <strong>Tautkan Perangkat</strong> → pilih{" "}
+                        <strong>Tautkan dengan nomor telepon saja</strong> → masukkan kode di atas.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

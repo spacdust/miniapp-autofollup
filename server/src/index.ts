@@ -43,6 +43,8 @@ async function bootstrap(): Promise<void> {
         status: wa.status,
         phone: wa.phone,
         name: wa.name,
+        labelsWarning: wa.labelsWarning ?? null,
+        pairingCode: wa.pairingCode ?? null,
       });
       if (wa.status === "qr" && wa.qr) {
         socket.emit("wa:qr", { accountId: wa.accountId, qr: wa.qr });

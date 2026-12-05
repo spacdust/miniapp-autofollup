@@ -143,6 +143,7 @@ export function App() {
       phone: string | null;
       name: string | null;
       labelsWarning?: string | null;
+      pairingCode?: string | null;
     }) => {
       setAccounts((prev) =>
         prev.map((a) =>
@@ -155,6 +156,7 @@ export function App() {
                   phone: data.phone,
                   name: data.name,
                   labelsWarning: data.labelsWarning ?? null,
+                  pairingCode: data.pairingCode ?? null,
                   qr: data.status === "qr" ? a.wa.qr : null,
                 },
               }
@@ -172,6 +174,7 @@ export function App() {
                   phone: data.phone,
                   name: data.name,
                   labelsWarning: data.labelsWarning ?? null,
+                  pairingCode: data.pairingCode ?? null,
                   qr: data.status === "qr" ? prev.wa.qr : null,
                 },
               }

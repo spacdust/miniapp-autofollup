@@ -23,6 +23,7 @@ import {
   disconnectWhatsApp,
   getAllWaStates,
   getWaState,
+  requestWhatsAppPairingCode,
   resetWhatsAppSession,
   sendWhatsAppText,
   startWhatsAppForAccount,
@@ -441,6 +442,19 @@ export function createApiRouter(io: SocketIOServer): Router {
     }
     await resetWhatsAppSession(accountId, io);
     res.json(getWaState(accountId));
+  });
+
+  router.post("/accounts/:accountId/wa/pairing-code", async (req: Request, res: Response) => {
+    const accountId = Number(req.params.accountId);
+    const { phone } = (req.body ?? {}) as { phone?: string };
+    try {
+      const result = await requestWhatsAppPairingCode(accountId, String(phone ?? ""), io);
+      res.json({ ok: true, ...result, state: getWaState(accountId) });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Gagal membuat kode pairing WhatsApp",
+      });
+    }
   });
 
   router.post("/accounts/:accountId/wa/sync-labels", async (req: Request, res: Response) => {

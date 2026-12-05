@@ -7,6 +7,7 @@ export interface WaState {
   phone: string | null;
   name: string | null;
   labelsWarning?: string | null;
+  pairingCode?: string | null;
 }
 
 export interface Account {

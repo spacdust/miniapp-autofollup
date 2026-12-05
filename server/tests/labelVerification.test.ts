@@ -12,8 +12,14 @@ const { initDb } = await import("../src/database/db.js");
 const { accountRepo, labelRepo, leadRepo, messageRepo } = await import(
   "../src/database/repositories.js"
 );
-const { __configureRuntimeForTest, isAccountLabelsReady, syncLatestLabelsIncremental } =
-  await import("../src/whatsapp/client.js");
+const {
+  __configureRuntimeForTest,
+  getWaState,
+  isAccountLabelsReady,
+  normalizePairingPhone,
+  requestWhatsAppPairingCode,
+  syncLatestLabelsIncremental,
+} = await import("../src/whatsapp/client.js");
 const { verifyPendingLeadsForAccount } = await import("../src/whatsapp/followUpScheduler.js");
 
 const db = initDb();
@@ -186,4 +192,38 @@ test("labeled lead via :0 PN or @lid is moved to DONE and never enters ACTIVE", 
   const candidates = leadRepo.listFollowUpCandidates(acc.id, "after_outbound", true);
   assert.equal(candidates.some((c) => c.id === labeledLead.id), false);
   assert.equal(candidates.some((c) => c.id === cleanLead.id), false); // cleanLead is PENDING
+});
+
+test("pairing code normalizes Indonesian numbers and rejects invalid/connected accounts", async () => {
+  assert.equal(normalizePairingPhone("0812-3456-7890"), "6281234567890");
+  assert.equal(normalizePairingPhone("+62 812 3456 7890"), "6281234567890");
+
+  const acc = accountRepo.create("Pairing Test");
+
+  await assert.rejects(
+    () => requestWhatsAppPairingCode(acc.id, "12345", fakeIo),
+    /Nomor WhatsApp tidak valid/
+  );
+
+  __configureRuntimeForTest(acc.id, { status: "connected" });
+  await assert.rejects(
+    () => requestWhatsAppPairingCode(acc.id, "081234567890", fakeIo),
+    /sudah terhubung/
+  );
+
+  __configureRuntimeForTest(acc.id, {
+    status: "qr",
+    sock: {
+      authState: { creds: { registered: false } },
+      requestPairingCode: async (phone: string) => {
+        assert.equal(phone, "6281234567890");
+        return "ABCD1234";
+      },
+    } as never,
+  });
+
+  const res = await requestWhatsAppPairingCode(acc.id, "0812-3456-7890", fakeIo);
+  assert.equal(res.phone, "6281234567890");
+  assert.equal(res.pairingCode, "ABCD1234");
+  assert.equal(getWaState(acc.id).pairingCode, "ABCD1234");
 });

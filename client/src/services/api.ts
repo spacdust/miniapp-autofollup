@@ -75,6 +75,14 @@ export const api = {
     request<WaState>(`/api/accounts/${accountId}/wa/disconnect`, { method: "POST" }),
   resetWa: (accountId: number) =>
     request<WaState>(`/api/accounts/${accountId}/wa/reset`, { method: "POST" }),
+  requestPairingCode: (accountId: number, phone: string) =>
+    request<{ ok: boolean; pairingCode: string; phone: string; state: WaState }>(
+      `/api/accounts/${accountId}/wa/pairing-code`,
+      {
+        method: "POST",
+        body: JSON.stringify({ phone }),
+      }
+    ),
   syncWaLabels: (accountId: number) =>
     request<{ ok: boolean }>(`/api/accounts/${accountId}/wa/sync-labels`, { method: "POST" }),
 

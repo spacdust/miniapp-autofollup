@@ -30,6 +30,7 @@ export interface WaStateSnapshot {
   phone: string | null;
   name: string | null;
   labelsWarning?: string | null;
+  pairingCode?: string | null;
 }
 
 interface AccountRuntime {
@@ -82,6 +83,7 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
         phone: null,
         name: null,
         labelsWarning: null,
+        pairingCode: null,
       },
     };
     runtimes.set(accountId, rt);
@@ -100,6 +102,8 @@ function emitState(rt: AccountRuntime): void {
     status: rt.state.status,
     phone: rt.state.phone,
     name: rt.state.name,
+    labelsWarning: rt.state.labelsWarning ?? null,
+    pairingCode: rt.state.pairingCode ?? null,
   });
   if (rt.state.status === "qr" && rt.state.qr) {
     ioRef.emit("wa:qr", { accountId: rt.accountId, qr: rt.state.qr });
@@ -467,6 +471,7 @@ export async function startWhatsAppForAccount(
         rt.connectedAtMs = Date.now();
         rt.state.status = "connected";
         rt.state.qr = null;
+        rt.state.pairingCode = null;
         rt.state.phone = socket.user?.id ? extractPhoneFromJid(socket.user.id) : null;
         rt.state.name = socket.user?.name ?? null;
         emitState(rt);
@@ -517,6 +522,7 @@ export async function startWhatsAppForAccount(
         rt.hasSyncedLabelsSinceConnect = false;
         rt.lastSyncFailureMs = 0;
         rt.state.labelsWarning = null;
+        rt.state.pairingCode = null;
         rt.state.qr = null;
         rt.state.phone = null;
         rt.state.name = null;
@@ -646,6 +652,62 @@ export async function startWhatsAppForAccount(
 
 export function isAccountLabelsReady(accountId: number): boolean {
   return getOrCreateRuntime(accountId).hasSyncedLabelsSinceConnect;
+}
+
+export function normalizePairingPhone(raw: string): string {
+  let digits = raw.replace(/\D/g, "");
+  if (digits.startsWith("0")) {
+    digits = `62${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+export async function requestWhatsAppPairingCode(
+  accountId: number,
+  rawPhone: string,
+  io: SocketIOServer
+): Promise<{ pairingCode: string; phone: string }> {
+  if (!accountRepo.findById(accountId)) {
+    throw new Error("Akun tidak ditemukan");
+  }
+
+  const phone = normalizePairingPhone(rawPhone);
+  if (phone.length < 10 || phone.length > 15) {
+    throw new Error("Nomor WhatsApp tidak valid (contoh: 081234567890 atau 6281234567890)");
+  }
+
+  const rt = getOrCreateRuntime(accountId);
+  if (rt.state.status === "connected") {
+    throw new Error("WhatsApp nomor ini sudah terhubung");
+  }
+
+  if (rt.sock?.authState?.creds?.registered) {
+    await resetWhatsAppSession(accountId, io);
+  } else if (!rt.sock || rt.state.status === "disconnected") {
+    await startWhatsAppForAccount(accountId, io);
+  }
+
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    const status = getWaState(accountId).status;
+    if (status === "connected") {
+      throw new Error("WhatsApp nomor ini sudah terhubung");
+    }
+    if (rt.sock && status === "qr") {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  if (!rt.sock || getWaState(accountId).status !== "qr") {
+    throw new Error("Koneksi WhatsApp belum siap. Coba klik Reset Sesi lalu minta kode lagi.");
+  }
+
+  const code = await rt.sock.requestPairingCode(phone);
+  rt.state.pairingCode = code;
+  emitState(rt);
+  logger.info({ accountId, phone }, "WhatsApp pairing code requested");
+  return { pairingCode: code, phone };
 }
 
 export function getWaConnectedAt(accountId: number): number {
