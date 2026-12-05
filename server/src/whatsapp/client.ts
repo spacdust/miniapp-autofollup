@@ -428,7 +428,7 @@ export async function startWhatsAppForAccount(
       markOnlineOnConnect: false,
       syncFullHistory: true,
       appStateMacVerification: {
-        patch: true,
+        patch: false,
         snapshot: true,
       },
     });
@@ -817,7 +817,7 @@ export async function syncLatestLabelsIncremental(
 
       const timedOut = await Promise.race([
         rt.sock!.resyncAppState(["regular"], true).then(() => false),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 8000)),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 20_000)),
       ]);
 
       if (timedOut) {
