@@ -303,6 +303,39 @@ export function createApiRouter(io: SocketIOServer): Router {
     res.status(201).json({ account, wa: getWaState(account.id) });
   });
 
+  router.post("/accounts/:accountId/copy-from", (req: Request, res: Response) => {
+    const accountId = Number(req.params.accountId);
+    const { sourceAccountId } = (req.body ?? {}) as { sourceAccountId?: number };
+    const target = accountRepo.findById(accountId);
+    const source = accountRepo.findById(Number(sourceAccountId));
+
+    if (!target || !source) {
+      res.status(404).json({ error: "Nomor sumber atau tujuan tidak ditemukan" });
+      return;
+    }
+    if (target.id === source.id) {
+      res.status(400).json({ error: "Tidak bisa menyalin dari nomor yang sama" });
+      return;
+    }
+
+    const updated = accountRepo.update(target.id, {
+      cs_name: source.cs_name,
+      followup_trigger_mode: source.followup_trigger_mode,
+      followup_window_enabled: Boolean(source.followup_window_enabled),
+      followup_send_start: source.followup_send_start,
+      followup_send_end: source.followup_send_end,
+      followup_cooldown_seconds: source.followup_cooldown_seconds,
+      reset_on_customer_reply: Boolean(source.reset_on_customer_reply),
+      auto_done_after_last_layer: Boolean(source.auto_done_after_last_layer),
+      skip_labeled_leads: Boolean(source.skip_labeled_leads),
+      auto_followup_rules: source.auto_followup_rules,
+      business_context: source.business_context,
+    });
+
+    io.emit("account:updated", { account: updated });
+    res.json({ account: updated });
+  });
+
   router.put("/accounts/:accountId", (req: Request, res: Response) => {
     const accountId = Number(req.params.accountId);
     const existing = accountRepo.findById(accountId);

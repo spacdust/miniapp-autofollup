@@ -707,6 +707,9 @@ export function App() {
               {subTab === "settings" && (
                 <SettingsTab
                   account={activeAccount}
+                  otherAccounts={accounts
+                    .filter((a) => a.id !== activeAccount.id)
+                    .map((a) => ({ id: a.id, name: a.name }))}
                   wa={overview.wa}
                   canDeleteAccount={accounts.length > 1}
                   onSaved={() => {

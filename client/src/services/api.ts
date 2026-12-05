@@ -60,6 +60,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  copyAccountSettings: (accountId: number, sourceAccountId: number) =>
+    request<{ account: Account }>(`/api/accounts/${accountId}/copy-from`, {
+      method: "POST",
+      body: JSON.stringify({ sourceAccountId }),
+    }),
   deleteAccount: (accountId: number) =>
     request<{ ok: boolean }>(`/api/accounts/${accountId}`, { method: "DELETE" }),
 

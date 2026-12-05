@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { CheckCircle2, RefreshCw, Save, Sliders, Smartphone, Trash2, WifiOff } from "lucide-react";
+import { CheckCircle2, Copy, RefreshCw, Save, Sliders, Smartphone, Trash2, WifiOff } from "lucide-react";
 import { api } from "../services/api";
 import type { Account, WaState } from "../types";
 
 interface SettingsTabProps {
   account: Account;
+  otherAccounts: Array<{ id: number; name: string }>;
   wa: WaState;
   canDeleteAccount: boolean;
   onSaved: () => void;
@@ -15,6 +16,7 @@ interface SettingsTabProps {
 
 export function SettingsTab({
   account,
+  otherAccounts,
   wa,
   canDeleteAccount,
   onSaved,
@@ -42,6 +44,10 @@ export function SettingsTab({
   const [businessContext, setBusinessContext] = useState(account.business_context || "");
   const [saving, setSaving] = useState(false);
   const [waBusy, setWaBusy] = useState(false);
+  const [copySourceId, setCopySourceId] = useState<string>(
+    otherAccounts[0] ? String(otherAccounts[0].id) : ""
+  );
+  const [copying, setCopying] = useState(false);
 
   useEffect(() => {
     setName(account.name);
@@ -55,8 +61,35 @@ export function SettingsTab({
     setAutoDoneAfterLastLayer(account.auto_done_after_last_layer !== 0);
     setSkipLabeledLeads(account.skip_labeled_leads !== 0);
     setBusinessContext(account.business_context || "");
+    setCopySourceId(otherAccounts[0] ? String(otherAccounts[0].id) : "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account.id]);
+
+  async function handleCopyFromOther() {
+    const srcId = Number(copySourceId);
+    if (!srcId) return;
+    setCopying(true);
+    try {
+      const res = await api.copyAccountSettings(account.id, srcId);
+      const copied = res.account;
+      setCsName(copied.cs_name || "");
+      setTriggerMode(copied.followup_trigger_mode === "after_any" ? "after_any" : "after_outbound");
+      setWindowEnabled(Boolean(copied.followup_window_enabled));
+      setSendStart(copied.followup_send_start || "08:00");
+      setSendEnd(copied.followup_send_end || "21:00");
+      setCooldownSec(String(copied.followup_cooldown_seconds ?? 8));
+      setResetOnCustomerReply(copied.reset_on_customer_reply !== 0);
+      setAutoDoneAfterLastLayer(copied.auto_done_after_last_layer !== 0);
+      setSkipLabeledLeads(copied.skip_labeled_leads !== 0);
+      setBusinessContext(copied.business_context || "");
+      onNotify("Pengaturan & aturan layer berhasil disalin");
+      onSaved();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Gagal menyalin pengaturan", "err");
+    } finally {
+      setCopying(false);
+    }
+  }
 
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
@@ -246,6 +279,37 @@ export function SettingsTab({
             </button>
           )}
         </div>
+
+        {otherAccounts.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/50 p-3">
+            <div className="text-xs text-emerald-950">
+              <span className="font-semibold">Ambil dari Nomor Lain:</span>{" "}
+              <span className="text-emerald-800">salin aturan layer &amp; semua pengaturan.</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={copySourceId}
+                onChange={(e) => setCopySourceId(e.target.value)}
+                className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800 focus:border-emerald-600 focus:outline-none"
+              >
+                {otherAccounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={copying || !copySourceId}
+                onClick={() => void handleCopyFromOther()}
+                className="btn-tactile inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                {copying ? "Menyalin..." : "Ambil"}
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="space-y-1.5">
