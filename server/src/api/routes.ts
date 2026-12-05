@@ -479,6 +479,7 @@ export function createApiRouter(io: SocketIOServer): Router {
       aiQueueLength: getGlobalAiQueueLength(),
       stats: {
         totalLeads: leads.length,
+        pendingCount: leads.filter((l) => l.status === "PENDING").length,
         activeCount: leads.filter((l) => l.status === "ACTIVE" && !l.is_paused).length,
         pausedCount: leads.filter((l) => Boolean(l.is_paused)).length,
         doneCount: leads.filter((l) => l.status === "DONE").length,
@@ -648,7 +649,7 @@ export function createApiRouter(io: SocketIOServer): Router {
   // --- Per-Account Logs & AI Preview ---
   router.get("/accounts/:accountId/logs", (req: Request, res: Response) => {
     const accountId = Number(req.params.accountId);
-    const limit = Math.min(200, Math.max(10, Number(req.query.limit ?? 60) || 60));
+    const limit = Math.min(500, Math.max(10, Number(req.query.limit ?? 200) || 200));
     res.json({
       logs: followUpLogRepo.listByAccount(accountId, limit),
       stats: followUpLogRepo.getStatsByAccount(accountId),

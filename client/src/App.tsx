@@ -116,7 +116,7 @@ export function App() {
       const [ov, ld, lg] = await Promise.all([
         api.getOverview(route.accountId),
         api.getLeads(route.accountId),
-        api.getLogs(route.accountId, 80),
+        api.getLogs(route.accountId, 200),
       ]);
       setOverview(ov);
       setLeads(ld.leads);
@@ -192,23 +192,30 @@ export function App() {
       }
     };
 
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = (refreshActive: boolean) => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void loadAccounts();
+        if (refreshActive) {
+          void loadActiveAccountData();
+        }
+      }, 250);
+    };
+
     const onLeadChanged = (data: { accountId: number }) => {
-      void loadAccounts();
-      if (route.mode === "account" && route.accountId === data.accountId) {
-        void loadActiveAccountData();
-      }
+      const isCurrent = route.mode === "account" && route.accountId === data.accountId;
+      scheduleRefresh(isCurrent);
     };
 
     const onLog = (data: { accountId: number }) => {
-      void loadAccounts();
-      if (route.mode === "account" && route.accountId === data.accountId) {
-        void loadActiveAccountData();
-      }
+      const isCurrent = route.mode === "account" && route.accountId === data.accountId;
+      scheduleRefresh(isCurrent);
     };
 
     const onAccountChanged = () => {
-      void loadAccounts();
-      void loadActiveAccountData();
+      scheduleRefresh(true);
     };
 
     socket.on("wa:status", onWaStatus);
@@ -221,6 +228,7 @@ export function App() {
     socket.on("labels:updated", onLeadChanged);
 
     return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
       socket.off("wa:status", onWaStatus);
       socket.off("wa:qr", onWaQr);
       socket.off("lead:updated", onLeadChanged);

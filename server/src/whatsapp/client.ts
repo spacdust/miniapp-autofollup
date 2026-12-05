@@ -39,7 +39,11 @@ interface AccountRuntime {
   consecutive405Count: number;
   sentByBotIds: Set<string>;
   lastIncrementalSyncMs: number;
-  incrementalSyncPromise: Promise<void> | null;
+  incrementalSyncPromise: Promise<boolean> | null;
+  hasSyncedLabelsSinceConnect: boolean;
+  connectedAtMs: number;
+  pendingSnapshotBuffer: Array<{ chatKeys: string[]; labelId: string }> | null;
+  pendingAssociationTasks: Set<Promise<void>>;
   state: WaStateSnapshot;
 }
 
@@ -60,6 +64,10 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
       sentByBotIds: new Set<string>(),
       lastIncrementalSyncMs: 0,
       incrementalSyncPromise: null,
+      hasSyncedLabelsSinceConnect: false,
+      connectedAtMs: 0,
+      pendingSnapshotBuffer: null,
+      pendingAssociationTasks: new Set<Promise<void>>(),
       state: {
         accountId,
         status: "disconnected",
@@ -216,6 +224,9 @@ async function handleUpsertMessages(
     const parsed = extractMessageText(msg);
     if (!parsed) continue;
 
+    // Sync live labels from device utama BEFORE emitting lead to queue/UI
+    await syncLatestLabelsIncremental(rt.accountId, true);
+
     const keyAny = msg.key as { remoteJidAlt?: string; senderPn?: string } | undefined;
     const altJid = keyAny?.remoteJidAlt || keyAny?.senderPn || null;
     const { canonicalJid, phone } = await resolveCanonicalJidAndPhone(rt, jid, altJid);
@@ -226,9 +237,6 @@ async function handleUpsertMessages(
       phone,
       pushName,
     });
-
-    // Immediately pull latest incremental label changes from device utama (throttled ~2.5s)
-    await syncLatestLabelsIncremental(rt.accountId);
 
     // Sync any persisted WA labels from device utama (matched by jid, canonicalJid, or phone)
     labelRepo.syncLabelsForLead(rt.accountId, lead.id, [jid, canonicalJid, phone]);
@@ -339,20 +347,29 @@ export async function startWhatsAppForAccount(
       if (connection === "open") {
         rt.reconnectAttempts = 0;
         rt.consecutive405Count = 0;
+        rt.hasSyncedLabelsSinceConnect = false;
+        rt.connectedAtMs = Date.now();
         rt.state.status = "connected";
         rt.state.qr = null;
         rt.state.phone = socket.user?.id ? extractPhoneFromJid(socket.user.id) : null;
         rt.state.name = socket.user?.name ?? null;
         emitState(rt);
-        logger.info(
-          { accountId, phone: rt.state.phone, name: rt.state.name },
-          "WhatsApp connected"
-        );
-        if (labelRepo.listActiveByAccount(accountId).length === 0) {
-          void syncAccountWaLabels(accountId).catch((err) => {
-            logger.debug({ err, accountId }, "Initial label resync skipped/failed");
+        // Move any previously ACTIVE leads to PENDING until live label verification completes
+        const movedToPending = leadRepo.markActiveLeadsPendingForAccount(accountId);
+        if (movedToPending > 0) {
+          io.emit("labels:updated", {
+            accountId,
+            labels: labelRepo.listActiveByAccount(accountId),
           });
         }
+        logger.info(
+          { accountId, phone: rt.state.phone, name: rt.state.name, movedToPending },
+          "WhatsApp connected"
+        );
+        // Always sync latest labels from main device on connect before allowing follow-ups
+        void syncLatestLabelsIncremental(accountId, true).catch((err) => {
+          logger.debug({ err, accountId }, "Initial label sync failed");
+        });
         // Lazily backfill missing profile pictures for existing leads
         void (async () => {
           const missing = leadRepo
@@ -380,6 +397,8 @@ export async function startWhatsAppForAccount(
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
         rt.state.status = "disconnected";
+        rt.connectedAtMs = 0;
+        rt.hasSyncedLabelsSinceConnect = false;
         rt.state.qr = null;
         rt.state.phone = null;
         rt.state.name = null;
@@ -430,41 +449,58 @@ export async function startWhatsAppForAccount(
       });
     });
 
-    socket.ev.on("labels.association", async ({ association, type }) => {
+    socket.ev.on("labels.association", ({ association, type }) => {
       if (association.type !== "label_jid") return;
-      const chatId = association.chatId;
-      const { canonicalJid, phone } = await resolveCanonicalJidAndPhone(rt, chatId);
+      const snapshotBuffer = rt.pendingSnapshotBuffer;
       const isAttach = type === "add";
 
-      // Persist label association permanently in SQLite so it survives restarts
-      labelRepo.setChatLabel(
-        rt.accountId,
-        [chatId, canonicalJid, phone],
-        association.labelId,
-        isAttach
-      );
-      logger.info(
-        { accountId: rt.accountId, chatId, phone, labelId: association.labelId, type },
-        "WA label association synced"
-      );
+      const task = (async () => {
+        const chatId = association.chatId;
+        const { canonicalJid, phone } = await resolveCanonicalJidAndPhone(rt, chatId);
 
-      const lead =
-        leadRepo.findByAccountAndJid(rt.accountId, chatId) ??
-        leadRepo.findByAccountAndJid(rt.accountId, canonicalJid) ??
-        (phone.length >= 7
-          ? leadRepo.findByAccountAndPhone(rt.accountId, phone)
-          : undefined);
+        // If atomic snapshot sync is in progress, buffer additions until resyncAppState completes
+        if (snapshotBuffer && isAttach) {
+          snapshotBuffer.push({
+            chatKeys: [chatId, canonicalJid, phone],
+            labelId: association.labelId,
+          });
+          return;
+        }
 
-      if (!lead) return;
+        // Persist label association permanently in SQLite so it survives restarts
+        labelRepo.setChatLabel(
+          rt.accountId,
+          [chatId, canonicalJid, phone],
+          association.labelId,
+          isAttach
+        );
+        logger.info(
+          { accountId: rt.accountId, chatId, phone, labelId: association.labelId, type },
+          "WA label association synced"
+        );
 
-      if (isAttach) {
-        labelRepo.attachToLead(rt.accountId, lead.id, association.labelId);
-      } else {
-        labelRepo.detachFromLead(lead.id, association.labelId);
-      }
+        const lead =
+          leadRepo.findByAccountAndJid(rt.accountId, chatId) ??
+          leadRepo.findByAccountAndJid(rt.accountId, canonicalJid) ??
+          (phone.length >= 7
+            ? leadRepo.findByAccountAndPhone(rt.accountId, phone)
+            : undefined);
 
-      const labels = labelRepo.getForLead(lead.id);
-      io.emit("lead:updated", { accountId: rt.accountId, lead: { ...lead, labels } });
+        if (!lead) return;
+
+        if (isAttach) {
+          labelRepo.attachToLead(rt.accountId, lead.id, association.labelId);
+        } else {
+          labelRepo.detachFromLead(lead.id, association.labelId);
+        }
+
+        const labels = labelRepo.getForLead(lead.id);
+        io.emit("lead:updated", { accountId: rt.accountId, lead: { ...lead, labels } });
+      })().finally(() => {
+        rt.pendingAssociationTasks.delete(task);
+      });
+
+      rt.pendingAssociationTasks.add(task);
     });
   } catch (err) {
     logger.error({ err, accountId }, "Failed to start WhatsApp socket");
@@ -475,29 +511,72 @@ export async function startWhatsAppForAccount(
   }
 }
 
-export async function syncLatestLabelsIncremental(accountId: number): Promise<void> {
+export function isAccountLabelsReady(accountId: number): boolean {
+  return getOrCreateRuntime(accountId).hasSyncedLabelsSinceConnect;
+}
+
+export function getWaConnectedAt(accountId: number): number {
+  return getOrCreateRuntime(accountId).connectedAtMs;
+}
+
+export async function resolveLeadChatKeys(
+  accountId: number,
+  jid: string,
+  phone?: string
+): Promise<string[]> {
   const rt = getOrCreateRuntime(accountId);
-  if (!rt.sock || rt.state.status !== "connected") return;
+  const { canonicalJid, phone: resolvedPhone } = await resolveCanonicalJidAndPhone(rt, jid);
+  return Array.from(
+    new Set([jid, canonicalJid, resolvedPhone, phone ?? ""].map((k) => k.trim()).filter(Boolean))
+  );
+}
+
+export async function syncLatestLabelsIncremental(
+  accountId: number,
+  force = false
+): Promise<boolean> {
+  const rt = getOrCreateRuntime(accountId);
+  if (!rt.sock || rt.state.status !== "connected") return false;
 
   if (rt.incrementalSyncPromise) {
     return rt.incrementalSyncPromise;
   }
-  if (Date.now() - rt.lastIncrementalSyncMs < 3000) {
-    return;
+  if (!force && rt.hasSyncedLabelsSinceConnect && Date.now() - rt.lastIncrementalSyncMs < 3000) {
+    return true;
   }
 
   rt.incrementalSyncPromise = (async () => {
+    const buffer: Array<{ chatKeys: string[]; labelId: string }> = [];
+    rt.pendingSnapshotBuffer = buffer;
     try {
       if (rt.authKeys) {
         await rt.authKeys.set({
           "app-state-sync-version": { regular: null },
         });
       }
-      labelRepo.clearAccountAssociations(accountId);
-      await Promise.race([
-        rt.sock!.resyncAppState(["regular"], true),
-        new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+
+      const timedOut = await Promise.race([
+        rt.sock!.resyncAppState(["regular"], true).then(() => false),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 8000)),
       ]);
+
+      if (timedOut) {
+        logger.warn({ accountId }, "Live label snapshot sync timed out");
+        return false;
+      }
+
+      // Wait for all in-flight labels.association handlers to finish resolving JIDs before swapping DB
+      if (rt.pendingAssociationTasks.size > 0) {
+        await Promise.allSettled(Array.from(rt.pendingAssociationTasks));
+      }
+
+      // Atomically replace account label associations only after full snapshot succeeds
+      rt.pendingSnapshotBuffer = null;
+      labelRepo.clearAccountAssociations(accountId);
+      for (const item of buffer) {
+        labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
+      }
+
       const existingLeads = leadRepo.listByAccount(accountId);
       for (const lead of existingLeads) {
         const { canonicalJid, phone } = await resolveCanonicalJidAndPhone(rt, lead.jid);
@@ -513,9 +592,13 @@ export async function syncLatestLabelsIncremental(accountId: number): Promise<vo
         }
       }
       rt.lastIncrementalSyncMs = Date.now();
+      rt.hasSyncedLabelsSinceConnect = true;
+      return true;
     } catch (err) {
       logger.debug({ err, accountId }, "Live label snapshot sync failed");
+      return false;
     } finally {
+      rt.pendingSnapshotBuffer = null;
       rt.incrementalSyncPromise = null;
     }
   })();

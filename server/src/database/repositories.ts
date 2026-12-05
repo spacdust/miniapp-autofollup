@@ -1,6 +1,6 @@
 import { DEFAULT_FOLLOWUP_RULES, getDb } from "./db.js";
 
-export type LeadStatus = "ACTIVE" | "DONE";
+export type LeadStatus = "PENDING" | "ACTIVE" | "DONE";
 export type SenderType = "customer" | "admin" | "bot";
 
 export interface Account {
@@ -285,6 +285,7 @@ export const leadRepo = {
     jid: string;
     phone: string;
     pushName?: string | null;
+    initialStatus?: LeadStatus;
   }): Lead {
     const db = getDb();
     const existing = this.findByAccountAndJid(input.accountId, input.jid);
@@ -301,18 +302,43 @@ export const leadRepo = {
 
     const result = db
       .prepare(
-        `INSERT INTO leads (account_id, jid, phone, push_name)
-         VALUES (?, ?, ?, ?)`
+        `INSERT INTO leads (account_id, jid, phone, push_name, status)
+         VALUES (?, ?, ?, ?, ?)`
       )
-      .run(input.accountId, input.jid, input.phone, input.pushName?.trim() || null);
+      .run(
+        input.accountId,
+        input.jid,
+        input.phone,
+        input.pushName?.trim() || null,
+        input.initialStatus ?? "PENDING"
+      );
     return this.findById(Number(result.lastInsertRowid))!;
+  },
+
+  listPendingByAccount(accountId: number): Lead[] {
+    return getDb()
+      .prepare(
+        `SELECT * FROM leads WHERE account_id = ? AND status = 'PENDING' ORDER BY id ASC`
+      )
+      .all(accountId) as unknown as Lead[];
+  },
+
+  markActiveLeadsPendingForAccount(accountId: number): number {
+    const res = getDb()
+      .prepare(
+        `UPDATE leads
+         SET status = 'PENDING', updated_at = datetime('now')
+         WHERE account_id = ? AND status = 'ACTIVE'`
+      )
+      .run(accountId);
+    return Number(res.changes ?? 0);
   },
 
   listByAccount(accountId: number, params?: { search?: string; status?: string }): Lead[] {
     const conditions: string[] = ["l.account_id = ?"];
     const args: Array<string | number> = [accountId];
 
-    if (params?.status === "ACTIVE" || params?.status === "DONE") {
+    if (params?.status === "PENDING" || params?.status === "ACTIVE" || params?.status === "DONE") {
       conditions.push("l.status = ?");
       args.push(params.status);
     } else if (params?.status === "PAUSED") {
@@ -503,7 +529,7 @@ export const messageRepo = {
                last_sender = 'customer',
                followup_step = 0,
                last_followup_at = NULL,
-               status = 'ACTIVE',
+               status = 'PENDING',
                updated_at = datetime('now')
            WHERE id = ?`
         ).run(input.leadId);
@@ -854,6 +880,23 @@ export const labelRepo = {
     for (const row of rows) {
       stmt.run(accountId, leadId, row.label_id);
     }
+  },
+
+  hasChatLabel(accountId: number, chatKeys: string[]): boolean {
+    const keys = Array.from(new Set(chatKeys.map((k) => k.trim()).filter(Boolean)));
+    if (keys.length === 0) return false;
+    const placeholders = keys.map(() => "?").join(",");
+    const row = getDb()
+      .prepare(
+        `SELECT 1 FROM wa_chat_labels wcl
+         LEFT JOIN wa_labels wl ON wl.account_id = wcl.account_id AND wl.id = wcl.label_id
+         WHERE wcl.account_id = ?
+           AND wcl.chat_key IN (${placeholders})
+           AND (wl.deleted IS NULL OR wl.deleted = 0)
+         LIMIT 1`
+      )
+      .get(accountId, ...keys);
+    return Boolean(row);
   },
 };
 

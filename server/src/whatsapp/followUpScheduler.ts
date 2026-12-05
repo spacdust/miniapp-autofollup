@@ -14,7 +14,10 @@ import {
 import { generateFollowUpMessage } from "../llm/followUpAi.js";
 import { logger } from "../utils/logger.js";
 import {
+  getWaConnectedAt,
   getWaState,
+  isAccountLabelsReady,
+  resolveLeadChatKeys,
   sendWhatsAppImage,
   sendWhatsAppText,
   syncLatestLabelsIncremental,
@@ -212,13 +215,55 @@ export async function sendFollowUpToLead(
   }
 }
 
+const STARTUP_SETTLE_MS = 5_000;
 let isTickRunning = false;
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 const inFlightLeadIds = new Set<number>();
 
+async function verifyPendingLeadsForAccount(
+  account: Account,
+  io: SocketIOServer
+): Promise<boolean> {
+  if (getWaState(account.id).status !== "connected") return false;
+  const connectedAt = getWaConnectedAt(account.id);
+  if (!connectedAt || Date.now() - connectedAt < STARTUP_SETTLE_MS) {
+    return false;
+  }
+
+  const skipLabeled = account.skip_labeled_leads !== 0;
+  const pendingLeads = leadRepo.listPendingByAccount(account.id);
+
+  // Always ensure live labels are synced after connect (and whenever pending leads exist)
+  if (!isAccountLabelsReady(account.id) || pendingLeads.length > 0) {
+    const synced = await syncLatestLabelsIncremental(account.id, true);
+    if (!synced) return false;
+  }
+
+  for (const lead of pendingLeads) {
+    const chatKeys = await resolveLeadChatKeys(account.id, lead.jid, lead.phone);
+    labelRepo.syncLabelsForLead(account.id, lead.id, chatKeys);
+    const hasLabel =
+      labelRepo.getForLead(lead.id).length > 0 ||
+      labelRepo.hasChatLabel(account.id, chatKeys);
+
+    const targetStatus = skipLabeled && hasLabel ? "DONE" : "ACTIVE";
+    const updated = leadRepo.setStatus(lead.id, targetStatus) ?? lead;
+    io.emit("lead:updated", {
+      accountId: account.id,
+      lead: { ...updated, labels: labelRepo.getForLead(lead.id) },
+    });
+  }
+
+  return true;
+}
+
 async function processAccountTick(account: Account, io: SocketIOServer): Promise<void> {
-  if (!account.auto_followup_enabled) return;
   if (getWaState(account.id).status !== "connected") return;
+
+  const verified = await verifyPendingLeadsForAccount(account, io);
+  if (!verified) return;
+
+  if (!account.auto_followup_enabled) return;
   if (!isWithinWibWindow(account)) return;
 
   const rules = parseFollowUpRules(account.auto_followup_rules);
@@ -227,8 +272,8 @@ async function processAccountTick(account: Account, io: SocketIOServer): Promise
   const triggerMode =
     account.followup_trigger_mode === "after_any" ? "after_any" : "after_outbound";
   const skipLabeled = account.skip_labeled_leads !== 0;
-  if (skipLabeled) {
-    await syncLatestLabelsIncremental(account.id);
+  if (skipLabeled && !isAccountLabelsReady(account.id)) {
+    return;
   }
   const candidates = leadRepo.listFollowUpCandidates(account.id, triggerMode, skipLabeled);
   const nowMs = Date.now();
@@ -257,8 +302,23 @@ async function processAccountTick(account: Account, io: SocketIOServer): Promise
         if (!freshLead || freshLead.is_paused || freshLead.status !== "ACTIVE") return;
         if ((freshLead.followup_step ?? 0) !== step) return;
         if (triggerMode === "after_outbound" && freshLead.last_sender === "customer") return;
-        if (freshAcc.skip_labeled_leads !== 0 && labelRepo.getForLead(freshLead.id).length > 0) {
-          return;
+        if (freshAcc.skip_labeled_leads !== 0) {
+          // Final live label verification right before sending follow-up
+          const labelsVerified = await syncLatestLabelsIncremental(freshAcc.id, true);
+          if (!labelsVerified) return;
+          const chatKeys = await resolveLeadChatKeys(freshAcc.id, freshLead.jid, freshLead.phone);
+          labelRepo.syncLabelsForLead(freshAcc.id, freshLead.id, chatKeys);
+          const hasLabel =
+            labelRepo.getForLead(freshLead.id).length > 0 ||
+            labelRepo.hasChatLabel(freshAcc.id, chatKeys);
+          if (hasLabel) {
+            const doneLead = leadRepo.setStatus(freshLead.id, "DONE") ?? freshLead;
+            io.emit("lead:updated", {
+              accountId: freshAcc.id,
+              lead: { ...doneLead, labels: labelRepo.getForLead(freshLead.id) },
+            });
+            return;
+          }
         }
 
         await sendFollowUpToLead(freshLead, step, rule, io);
@@ -288,6 +348,6 @@ export function startFollowUpScheduler(io: SocketIOServer): void {
   }
   schedulerTimer = setInterval(() => {
     void runFollowUpTick(io);
-  }, 15_000);
-  logger.info("Multi-account auto follow-up scheduler started (15s interval)");
+  }, 5_000);
+  logger.info("Multi-account auto follow-up scheduler started (5s interval)");
 }

@@ -43,6 +43,7 @@ export interface AccountListItem extends Account {
     failedToday: number;
     totalSent: number;
     totalLeads: number;
+    pendingCount?: number;
     activeCount: number;
   };
 }
@@ -55,7 +56,7 @@ export interface Lead {
   push_name: string | null;
   custom_name: string | null;
   profile_pic_url: string | null;
-  status: "ACTIVE" | "DONE";
+  status: "PENDING" | "ACTIVE" | "DONE";
   is_paused: number;
   followup_step: number;
   last_followup_at: string | null;
@@ -113,6 +114,7 @@ export interface AccountOverview {
   aiQueueLength: number;
   stats: {
     totalLeads: number;
+    pendingCount?: number;
     activeCount: number;
     pausedCount: number;
     doneCount: number;

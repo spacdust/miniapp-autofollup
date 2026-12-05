@@ -66,6 +66,7 @@ function getNextDueMs(
   rules: FollowUpLayerRule[],
   account?: Account | null
 ): number {
+  if (lead.status === "PENDING") return Number.MAX_SAFE_INTEGER;
   if (lead.status === "DONE" || lead.is_paused) return Number.MAX_SAFE_INTEGER;
   if (account?.skip_labeled_leads !== 0 && (lead.labels?.length ?? 0) > 0) {
     return Number.MAX_SAFE_INTEGER;
@@ -89,6 +90,7 @@ function getNextScheduleInfo(
   rules: FollowUpLayerRule[],
   account?: Account | null
 ): { label: string; tone: "ready" | "waiting" | "paused" | "done" } {
+  if (lead.status === "PENDING") return { label: "Menunggu verifikasi label", tone: "waiting" };
   if (lead.status === "DONE") return { label: "Selesai", tone: "done" };
   if (lead.is_paused) return { label: "Dijeda", tone: "paused" };
   if (rules.length === 0) return { label: "Belum ada aturan", tone: "waiting" };
@@ -135,7 +137,7 @@ export function DashboardTab({
   onNotify,
 }: DashboardTabProps) {
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<"ALL" | "ACTIVE" | "LABELED" | "PAUSED" | "DONE">("ACTIVE");
+  const [filter, setFilter] = useState<"ALL" | "PENDING" | "ACTIVE" | "LABELED" | "PAUSED" | "DONE">("ACTIVE");
   const [sortBy, setSortBy] = useState<SortKey>("latest");
   const [stepFilter, setStepFilter] = useState<string>("all");
   const [labelFilter, setLabelFilter] = useState<string>("all");
@@ -177,6 +179,7 @@ export function DashboardTab({
   const counts = useMemo(
     () => ({
       ALL: leads.length,
+      PENDING: leads.filter((l) => l.status === "PENDING").length,
       ACTIVE: leads.filter(
         (l) =>
           l.status === "ACTIVE" &&
@@ -198,6 +201,7 @@ export function DashboardTab({
     })();
 
     const filtered = leads.filter((l) => {
+      if (filter === "PENDING" && l.status !== "PENDING") return false;
       if (filter === "ACTIVE") {
         if (l.status !== "ACTIVE" || l.is_paused) return false;
         if (skipLabeled && (l.labels?.length ?? 0) > 0) return false;
@@ -343,6 +347,7 @@ export function DashboardTab({
             <div className="flex flex-wrap rounded-xl border border-zinc-200 bg-zinc-100/80 p-1 text-xs font-medium">
               {(
                 [
+                  { id: "PENDING", label: "Pending" },
                   { id: "ACTIVE", label: "Aktif" },
                   { id: "LABELED", label: "Berlabel" },
                   { id: "PAUSED", label: "Dijeda" },
@@ -628,7 +633,7 @@ export function DashboardTab({
                             </button>
                             {!isLabeledSkipped && (
                               <>
-                                {lead.status !== "DONE" && (
+                                {lead.status === "ACTIVE" && (
                                   <>
                                     <button
                                       type="button"
@@ -784,7 +789,7 @@ export function DashboardTab({
                       </button>
                       {!isLabeledSkipped && (
                         <>
-                          {lead.status !== "DONE" && (
+                          {lead.status === "ACTIVE" && (
                             <>
                               <button
                                 type="button"
