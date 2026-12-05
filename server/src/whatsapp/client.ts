@@ -426,11 +426,21 @@ export async function startWhatsAppForAccount(
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: true,
+      appStateMacVerification: {
+        patch: true,
+        snapshot: true,
+      },
     });
 
     rt.sock = socket;
     socket.ev.on("creds.update", (credsPatch) => {
-      void saveCreds();
+      if (rt.sock !== socket) return;
+      if (!fs.existsSync(authDir)) {
+        fs.mkdirSync(authDir, { recursive: true });
+      }
+      void saveCreds().catch((err) => {
+        logger.debug({ err, accountId }, "saveCreds skipped");
+      });
       if (
         (credsPatch.myAppStateKeyId || credsPatch.accountSyncCounter) &&
         rt.state.status === "connected" &&
@@ -445,6 +455,7 @@ export async function startWhatsAppForAccount(
     });
 
     socket.ev.on("messaging-history.set", () => {
+      if (rt.sock !== socket) return;
       if (rt.state.status === "connected" && !rt.hasSyncedLabelsSinceConnect) {
         rt.lastSyncFailureMs = 0;
         void syncLatestLabelsIncremental(accountId, true).catch((err) => {
@@ -454,6 +465,7 @@ export async function startWhatsAppForAccount(
     });
 
     socket.ev.on("connection.update", (update) => {
+      if (rt.sock !== socket) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -953,16 +965,23 @@ export async function disconnectWhatsApp(accountId: number): Promise<void> {
     clearTimeout(rt.reconnectTimer);
     rt.reconnectTimer = null;
   }
-  if (rt.sock) {
+  const sock = rt.sock;
+  rt.sock = null;
+  if (sock) {
     try {
-      await rt.sock.logout();
+      await sock.logout();
     } catch {
-      rt.sock.end(undefined);
+      sock.end(undefined);
     }
-    rt.sock = null;
   }
+  rt.connectedAtMs = 0;
+  rt.hasSyncedLabelsSinceConnect = false;
+  rt.lastSyncFailureMs = 0;
+  rt.requestedSyncKeys.clear();
   rt.state.status = "disconnected";
   rt.state.qr = null;
+  rt.state.pairingCode = null;
+  rt.state.labelsWarning = null;
   rt.state.phone = null;
   rt.state.name = null;
   emitState(rt);
