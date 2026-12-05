@@ -118,55 +118,158 @@ export function createApiRouter(io: SocketIOServer): Router {
     }
   });
 
-  router.put("/settings/global", (req: Request, res: Response) => {
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const updates: Record<string, string> = {};
-    if (typeof body.llm_api_key === "string" && body.llm_api_key.trim()) {
-      updates.llm_api_key = body.llm_api_key.trim();
-    }
-    if (typeof body.llm_base_url === "string") {
-      updates.llm_base_url = body.llm_base_url.trim();
-    }
-    if (typeof body.llm_model === "string") {
-      updates.llm_model = body.llm_model.trim();
-    }
-    if (body.ai_queue_cooldown_ms !== undefined) {
-      const ms = Math.min(15000, Math.max(0, Number(body.ai_queue_cooldown_ms) || 0));
-      updates.ai_queue_cooldown_ms = String(ms);
+  // --- Config Backup & Restore ---
+  router.get("/settings/backup", (_req: Request, res: Response) => {
+    const all = settingsRepo.getAll();
+    const accounts = accountRepo.listAll().map((acc) => ({
+      id: acc.id,
+      name: acc.name,
+      cs_name: acc.cs_name,
+      auto_followup_enabled: Boolean(acc.auto_followup_enabled),
+      followup_trigger_mode: acc.followup_trigger_mode,
+      followup_window_enabled: Boolean(acc.followup_window_enabled),
+      followup_send_start: acc.followup_send_start,
+      followup_send_end: acc.followup_send_end,
+      followup_cooldown_seconds: acc.followup_cooldown_seconds,
+      reset_on_customer_reply: Boolean(acc.reset_on_customer_reply),
+      auto_done_after_last_layer: Boolean(acc.auto_done_after_last_layer),
+      skip_labeled_leads: Boolean(acc.skip_labeled_leads),
+      auto_followup_rules: parseFollowUpRules(acc.auto_followup_rules),
+      business_context: acc.business_context,
+    }));
+
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      globalSettings: {
+        llm_api_key: all.llm_api_key ?? "",
+        llm_base_url: all.llm_base_url ?? "https://api.deepseek.com",
+        llm_model: all.llm_model ?? "deepseek-chat",
+        ai_queue_cooldown_ms: all.ai_queue_cooldown_ms ?? "1000",
+      },
+      accounts,
+    };
+
+    const dateTag = new Date().toISOString().slice(0, 10);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="autofollup-config-${dateTag}.json"`
+    );
+    res.send(JSON.stringify(payload, null, 2));
+  });
+
+  router.post("/settings/restore", (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      version?: number;
+      globalSettings?: Record<string, unknown>;
+      accounts?: Array<Record<string, unknown>>;
+    };
+
+    if (!body || typeof body !== "object" || (!body.globalSettings && !body.accounts)) {
+      res.status(400).json({ error: "Format file backup konfigurasi tidak valid" });
+      return;
     }
 
-    if (Object.keys(updates).length > 0) {
-      settingsRepo.setMany(updates);
-      io.emit("global:updated", {});
+    if (body.globalSettings && typeof body.globalSettings === "object") {
+      const gs = body.globalSettings;
+      const updates: Record<string, string> = {};
+      if (typeof gs.llm_api_key === "string") updates.llm_api_key = gs.llm_api_key.trim();
+      if (typeof gs.llm_base_url === "string") updates.llm_base_url = gs.llm_base_url.trim();
+      if (typeof gs.llm_model === "string") updates.llm_model = gs.llm_model.trim();
+      if (gs.ai_queue_cooldown_ms !== undefined) {
+        const ms = Math.min(15000, Math.max(0, Number(gs.ai_queue_cooldown_ms) || 0));
+        updates.ai_queue_cooldown_ms = String(ms);
+      }
+      if (Object.keys(updates).length > 0) {
+        settingsRepo.setMany(updates);
+      }
     }
+
+    let restoredAccounts = 0;
+    if (Array.isArray(body.accounts)) {
+      const existingList = accountRepo.listAll();
+      for (const item of body.accounts) {
+        if (!item || typeof item !== "object") continue;
+        const idNum = Number(item.id);
+        const nameStr = typeof item.name === "string" ? item.name.trim() : "";
+        let target =
+          (Number.isFinite(idNum) ? accountRepo.findById(idNum) : undefined) ??
+          (nameStr
+            ? existingList.find((a) => a.name.toLowerCase() === nameStr.toLowerCase())
+            : undefined);
+
+        if (!target) {
+          target = accountRepo.create(nameStr || "Nomor Baru");
+          void startWhatsAppForAccount(target.id, io);
+        }
+
+        const rulesRaw = item.auto_followup_rules;
+        const serializedRules =
+          rulesRaw !== undefined
+            ? JSON.stringify(
+                parseFollowUpRules(
+                  typeof rulesRaw === "string" ? rulesRaw : JSON.stringify(rulesRaw)
+                )
+              )
+            : undefined;
+
+        accountRepo.update(target.id, {
+          ...(nameStr ? { name: nameStr } : {}),
+          ...(typeof item.cs_name === "string" ? { cs_name: item.cs_name } : {}),
+          ...(item.auto_followup_enabled !== undefined
+            ? { auto_followup_enabled: Boolean(item.auto_followup_enabled) }
+            : {}),
+          ...(item.followup_trigger_mode === "after_outbound" ||
+          item.followup_trigger_mode === "after_any"
+            ? { followup_trigger_mode: item.followup_trigger_mode }
+            : {}),
+          ...(item.followup_window_enabled !== undefined
+            ? { followup_window_enabled: Boolean(item.followup_window_enabled) }
+            : {}),
+          ...(typeof item.followup_send_start === "string"
+            ? { followup_send_start: item.followup_send_start }
+            : {}),
+          ...(typeof item.followup_send_end === "string"
+            ? { followup_send_end: item.followup_send_end }
+            : {}),
+          ...(item.followup_cooldown_seconds !== undefined
+            ? { followup_cooldown_seconds: Number(item.followup_cooldown_seconds) }
+            : {}),
+          ...(item.reset_on_customer_reply !== undefined
+            ? { reset_on_customer_reply: Boolean(item.reset_on_customer_reply) }
+            : {}),
+          ...(item.auto_done_after_last_layer !== undefined
+            ? { auto_done_after_last_layer: Boolean(item.auto_done_after_last_layer) }
+            : {}),
+          ...(item.skip_labeled_leads !== undefined
+            ? { skip_labeled_leads: Boolean(item.skip_labeled_leads) }
+            : {}),
+          ...(serializedRules !== undefined ? { auto_followup_rules: serializedRules } : {}),
+          ...(typeof item.business_context === "string"
+            ? { business_context: item.business_context }
+            : {}),
+        });
+        restoredAccounts += 1;
+      }
+    }
+
+    io.emit("global:updated", {});
+    io.emit("account:updated", {});
 
     const all = settingsRepo.getAll();
     res.json({
-      llm_base_url: all.llm_base_url ?? "https://api.deepseek.com",
-      llm_model: all.llm_model ?? "deepseek-chat",
-      ai_queue_cooldown_ms: all.ai_queue_cooldown_ms ?? "1000",
-      llm_api_key_masked: maskApiKey(all.llm_api_key ?? ""),
-      has_llm_key: Boolean((all.llm_api_key ?? "").trim()),
-      aiQueueLength: getGlobalAiQueueLength(),
+      ok: true,
+      restoredAccounts,
+      globalSettings: {
+        llm_base_url: all.llm_base_url ?? "https://api.deepseek.com",
+        llm_model: all.llm_model ?? "deepseek-chat",
+        ai_queue_cooldown_ms: all.ai_queue_cooldown_ms ?? "1000",
+        llm_api_key_masked: maskApiKey(all.llm_api_key ?? ""),
+        has_llm_key: Boolean((all.llm_api_key ?? "").trim()),
+        aiQueueLength: getGlobalAiQueueLength(),
+      },
     });
-  });
-
-  router.post("/settings/global/models", async (req: Request, res: Response) => {
-    const { apiKey, baseUrl } = (req.body ?? {}) as {
-      apiKey?: string;
-      baseUrl?: string;
-    };
-    try {
-      const models = await fetchAvailableModels({ apiKey, baseUrl });
-      res.json({ models });
-    } catch (err) {
-      res.status(400).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : "Gagal mendeteksi model dari endpoint tersebut",
-      });
-    }
   });
 
   // --- Accounts ---

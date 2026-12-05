@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Bot, RefreshCw, Save, ShieldCheck } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Bot, Download, RefreshCw, Save, ShieldCheck, Upload } from "lucide-react";
 import { api } from "../services/api";
 import type { GlobalAiSettings } from "../types";
 
@@ -16,6 +17,11 @@ export function GlobalAiPage({ onNotify }: GlobalAiPageProps) {
   const [models, setModels] = useState<string[]>([]);
   const [detecting, setDetecting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [pendingRestore, setPendingRestore] = useState<{
+    fileName: string;
+    payload: unknown;
+  } | null>(null);
 
   useEffect(() => {
     api.getGlobalSettings().then((res) => {
@@ -70,6 +76,49 @@ export function GlobalAiPage({ onNotify }: GlobalAiPageProps) {
       onNotify(err instanceof Error ? err.message : "Gagal simpan AI Global", "err");
     } finally {
       setSaving(false);
+    }
+  }
+
+  function handleSelectRestoreFile(file: File | undefined) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result ?? ""));
+        setPendingRestore({ fileName: file.name, payload: parsed });
+      } catch {
+        onNotify("File JSON backup tidak valid", "err");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  async function confirmRestore() {
+    if (!pendingRestore) return;
+    setRestoring(true);
+    try {
+      const res = await api.restoreBackup(pendingRestore.payload);
+      setData(res.globalSettings);
+      setBaseUrl(res.globalSettings.llm_base_url || "https://api.deepseek.com");
+      setModel(res.globalSettings.llm_model || "deepseek-chat");
+      setCooldownMs(res.globalSettings.ai_queue_cooldown_ms || "1000");
+      setApiKey("");
+      setPendingRestore(null);
+      onNotify(
+        `Konfigurasi AI Global & ${res.restoredAccounts} nomor berhasil di-restore`
+      );
+      if (res.globalSettings.has_llm_key) {
+        api
+          .detectGlobalModels({ baseUrl: res.globalSettings.llm_base_url })
+          .then((m) => setModels(m.models))
+          .catch(() => {
+            // ignore
+          });
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Gagal restore konfigurasi", "err");
+    } finally {
+      setRestoring(false);
     }
   }
 
@@ -202,6 +251,78 @@ export function GlobalAiPage({ onNotify }: GlobalAiPageProps) {
           {saving ? "Menyimpan..." : "Simpan Pengaturan AI Global"}
         </button>
       </form>
+
+      {/* Backup & Restore Konfigurasi */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+        <div className="border-b border-slate-100 pb-3">
+          <h3 className="text-base font-semibold text-slate-900">
+            Backup & Restore Konfigurasi
+          </h3>
+          <p className="mt-0.5 text-xs text-slate-500">
+            Mencadangkan & memulihkan seluruh pengaturan (API Key AI, Custom Endpoint, Model yang dipilih, dan seluruh aturan/pengaturan tiap nomor).
+          </p>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <a
+            href="/api/settings/backup"
+            download
+            className="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800"
+          >
+            <Download className="h-4 w-4" />
+            Download Backup (.json)
+          </a>
+
+          <label className="btn-tactile inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-4 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50">
+            <Upload className="h-4 w-4 text-emerald-600" />
+            {restoring ? "Memulihkan..." : "Restore dari File (.json)"}
+            <input
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              disabled={restoring}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                handleSelectRestoreFile(f);
+              }}
+            />
+          </label>
+        </div>
+      </div>
+
+      {pendingRestore &&
+        createPortal(
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-900/45 p-4 backdrop-blur-[1px]">
+            <div className="w-full max-w-sm space-y-4 rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl">
+              <div className="space-y-1">
+                <h3 className="text-base font-bold text-zinc-900">Restore Konfigurasi?</h3>
+                <p className="text-xs leading-relaxed text-zinc-600">
+                  Pengaturan AI Global (API Key, Endpoint, Model) dan aturan tiap nomor akan ditimpa menggunakan file{" "}
+                  <strong>{pendingRestore.fileName}</strong>.
+                </p>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingRestore(null)}
+                  className="btn-tactile rounded-xl border border-zinc-300 px-3.5 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={restoring}
+                  onClick={() => void confirmRestore()}
+                  className="btn-tactile rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {restoring ? "Memulihkan..." : "Ya, Restore"}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

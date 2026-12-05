@@ -39,6 +39,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  restoreBackup: (payload: unknown) =>
+    request<{ ok: boolean; restoredAccounts: number; globalSettings: GlobalAiSettings }>(
+      "/api/settings/restore",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
 
   // Accounts
   getAccounts: () => request<{ accounts: AccountListItem[] }>("/api/accounts"),
