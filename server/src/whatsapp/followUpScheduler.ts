@@ -220,7 +220,7 @@ let isTickRunning = false;
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 const inFlightLeadIds = new Set<number>();
 
-async function verifyPendingLeadsForAccount(
+export async function verifyPendingLeadsForAccount(
   account: Account,
   io: SocketIOServer
 ): Promise<boolean> {

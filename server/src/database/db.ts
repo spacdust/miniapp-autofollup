@@ -22,6 +22,7 @@ export const DEFAULT_FOLLOWUP_RULES = JSON.stringify([
 ]);
 
 export function getDbPath(): string {
+  if (process.env.DB_PATH) return process.env.DB_PATH;
   return path.join(env.rootDir, "data", "autofollup.db");
 }
 
