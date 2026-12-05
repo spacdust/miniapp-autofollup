@@ -400,6 +400,7 @@ export async function startWhatsAppForAccount(
 
   const rt = getOrCreateRuntime(accountId);
   if (rt.isStarting) return;
+  if (rt.sock && rt.state.status !== "disconnected") return;
   rt.isStarting = true;
 
   if (rt.reconnectTimer) {
@@ -529,6 +530,7 @@ export async function startWhatsAppForAccount(
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
+        rt.sock = null;
         rt.state.status = "disconnected";
         rt.connectedAtMs = 0;
         rt.hasSyncedLabelsSinceConnect = false;
