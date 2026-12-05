@@ -2,7 +2,7 @@ param(
     [switch]$Dev
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 Set-Location $PSScriptRoot
 
 Write-Host "=== AutoFollowUp Launcher ===" -ForegroundColor Cyan
@@ -88,5 +88,10 @@ if ($needBuild) {
     Write-Host "[OK] Hasil build sudah siap." -ForegroundColor Green
 }
 
-Write-Host "[START] Menjalankan AutoFollowUp di http://localhost:3005 ..." -ForegroundColor Green
-npm start
+Write-Host "[START] Menjalankan AutoFollowUp di http://localhost:3005 (auto-restart aktif, tekan Ctrl+C untuk berhenti)..." -ForegroundColor Green
+while ($true) {
+    npm start
+    $code = $LASTEXITCODE
+    Write-Host "[WARN] Server berhenti dengan exit code $code. Restart otomatis dalam 3 detik..." -ForegroundColor Yellow
+    Start-Sleep -Seconds 3
+}

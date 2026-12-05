@@ -60,6 +60,11 @@ async function bootstrap(): Promise<void> {
     });
   }
 
+  server.on("error", (err) => {
+    logger.error({ err, port: env.port }, "HTTP server error");
+    process.exit(1);
+  });
+
   server.listen(env.port, () => {
     logger.info({ port: env.port }, "AutoFollowUp Multi-Account server running");
   });
@@ -67,6 +72,14 @@ async function bootstrap(): Promise<void> {
   await startAllAccounts(io);
   startFollowUpScheduler(io);
 }
+
+process.on("unhandledRejection", (reason) => {
+  logger.error({ err: reason }, "Unhandled promise rejection (kept alive)");
+});
+
+process.on("uncaughtException", (err) => {
+  logger.error({ err }, "Uncaught exception (kept alive)");
+});
 
 bootstrap().catch((err) => {
   logger.error({ err }, "Fatal startup error");
