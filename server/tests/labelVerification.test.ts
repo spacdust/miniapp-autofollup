@@ -255,3 +255,27 @@ test("pairing code normalizes Indonesian numbers and rejects invalid/connected a
   assert.equal(res.pairingCode, "ABCD1234");
   assert.equal(getWaState(acc.id).pairingCode, "ABCD1234");
 });
+
+test("DONE lead with un-synced wa_labels metadata still exposes label in listByAccount & getForLead", () => {
+  const acc = accountRepo.create("LeftJoin Label Test");
+  const lead = leadRepo.upsertByJid({
+    accountId: acc.id,
+    jid: "187157662670952@lid",
+    phone: "187157662670952",
+    pushName: "Selesai Lead",
+    initialStatus: "DONE",
+  });
+
+  // Simulate label_id "99" attached before wa_labels metadata row exists
+  labelRepo.setChatLabel(acc.id, ["628112233445@s.whatsapp.net", "187157662670952@lid"], "99", true);
+  const found = leadRepo.findByAccountAndAnyKey(acc.id, ["628112233445@s.whatsapp.net", "187157662670952@lid"]);
+  assert.equal(found?.id, lead.id);
+
+  labelRepo.attachToLead(acc.id, lead.id, "99");
+  assert.equal(labelRepo.getForLead(lead.id).length, 1);
+  assert.equal(labelRepo.getForLead(lead.id)[0]?.name, "Label #99");
+
+  const listed = leadRepo.listByAccount(acc.id);
+  assert.equal(listed[0]?.labels?.length, 1);
+  assert.equal(leadRepo.listFollowUpCandidates(acc.id, "after_outbound", true).length, 0);
+});

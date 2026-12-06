@@ -280,6 +280,19 @@ export const leadRepo = {
       .get(accountId, clean) as unknown as Lead | undefined;
   },
 
+  findByAccountAndAnyKey(accountId: number, keys: string[]): Lead | undefined {
+    const cleanKeys = Array.from(new Set(keys.map((k) => k.trim()).filter(Boolean)));
+    if (cleanKeys.length === 0) return undefined;
+    const placeholders = cleanKeys.map(() => "?").join(",");
+    return getDb()
+      .prepare(
+        `SELECT * FROM leads
+         WHERE account_id = ? AND (jid IN (${placeholders}) OR phone IN (${placeholders}))
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(accountId, ...cleanKeys, ...cleanKeys) as unknown as Lead | undefined;
+  },
+
   upsertByJid(input: {
     accountId: number;
     jid: string;
@@ -382,8 +395,8 @@ export const leadRepo = {
     const labelFilter = skipLabeled
       ? `AND NOT EXISTS (
            SELECT 1 FROM lead_labels ll
-           INNER JOIN wa_labels wl ON wl.account_id = ll.account_id AND wl.id = ll.label_id
-           WHERE ll.lead_id = l.id AND wl.deleted = 0
+           LEFT JOIN wa_labels wl ON wl.account_id = ll.account_id AND wl.id = ll.label_id
+           WHERE ll.lead_id = l.id AND (wl.deleted IS NULL OR wl.deleted = 0)
          )
          AND NOT EXISTS (
            SELECT 1 FROM wa_chat_labels wcl
@@ -812,10 +825,16 @@ export const labelRepo = {
   getForLead(leadId: number): WaLabel[] {
     return getDb()
       .prepare(
-        `SELECT w.* FROM wa_labels w
-         INNER JOIN lead_labels ll ON ll.account_id = w.account_id AND ll.label_id = w.id
-         WHERE ll.lead_id = ? AND w.deleted = 0
-         ORDER BY w.name COLLATE NOCASE ASC`
+        `SELECT ll.account_id,
+                ll.label_id AS id,
+                COALESCE(w.name, 'Label #' || ll.label_id) AS name,
+                COALESCE(w.color, 0) AS color,
+                0 AS deleted,
+                COALESCE(w.updated_at, datetime('now')) AS updated_at
+         FROM lead_labels ll
+         LEFT JOIN wa_labels w ON w.account_id = ll.account_id AND w.id = ll.label_id
+         WHERE ll.lead_id = ? AND (w.deleted IS NULL OR w.deleted = 0)
+         ORDER BY name COLLATE NOCASE ASC`
       )
       .all(leadId) as unknown as WaLabel[];
   },
@@ -906,10 +925,17 @@ function attachLabelsToLeads(leads: Lead[]): Lead[] {
   const placeholders = ids.map(() => "?").join(",");
   const rows = getDb()
     .prepare(
-      `SELECT ll.lead_id, w.* FROM lead_labels ll
-       INNER JOIN wa_labels w ON w.account_id = ll.account_id AND w.id = ll.label_id
-       WHERE ll.lead_id IN (${placeholders}) AND w.deleted = 0
-       ORDER BY w.name COLLATE NOCASE ASC`
+      `SELECT ll.lead_id,
+              ll.account_id,
+              ll.label_id AS id,
+              COALESCE(w.name, 'Label #' || ll.label_id) AS name,
+              COALESCE(w.color, 0) AS color,
+              0 AS deleted,
+              COALESCE(w.updated_at, datetime('now')) AS updated_at
+       FROM lead_labels ll
+       LEFT JOIN wa_labels w ON w.account_id = ll.account_id AND w.id = ll.label_id
+       WHERE ll.lead_id IN (${placeholders}) AND (w.deleted IS NULL OR w.deleted = 0)
+       ORDER BY name COLLATE NOCASE ASC`
     )
     .all(...ids) as unknown as Array<WaLabel & { lead_id: number }>;
 

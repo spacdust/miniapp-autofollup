@@ -637,12 +637,7 @@ export async function startWhatsAppForAccount(
           "WA label association synced"
         );
 
-        const lead =
-          leadRepo.findByAccountAndJid(rt.accountId, chatId) ??
-          leadRepo.findByAccountAndJid(rt.accountId, canonicalJid) ??
-          (phone.length >= 7
-            ? leadRepo.findByAccountAndPhone(rt.accountId, phone)
-            : undefined);
+        const lead = leadRepo.findByAccountAndAnyKey(rt.accountId, chatKeys);
 
         if (!lead) return;
 
