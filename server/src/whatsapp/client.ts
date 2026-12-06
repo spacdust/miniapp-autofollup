@@ -44,6 +44,7 @@ interface AccountRuntime {
   sentByBotIds: Set<string>;
   lastIncrementalSyncMs: number;
   lastSyncFailureMs: number;
+  rateLimitUntilMs: number;
   incrementalSyncPromise: Promise<boolean> | null;
   hasSyncedLabelsSinceConnect: boolean;
   connectedAtMs: number;
@@ -70,6 +71,7 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
       sentByBotIds: new Set<string>(),
       lastIncrementalSyncMs: 0,
       lastSyncFailureMs: 0,
+      rateLimitUntilMs: 0,
       incrementalSyncPromise: null,
       hasSyncedLabelsSinceConnect: false,
       connectedAtMs: 0,
@@ -480,6 +482,7 @@ export async function startWhatsAppForAccount(
         rt.consecutive405Count = 0;
         rt.hasSyncedLabelsSinceConnect = false;
         rt.lastSyncFailureMs = 0;
+        rt.rateLimitUntilMs = 0;
         rt.state.labelsWarning = null;
         rt.connectedAtMs = Date.now();
         rt.state.status = "connected";
@@ -535,6 +538,7 @@ export async function startWhatsAppForAccount(
         rt.connectedAtMs = 0;
         rt.hasSyncedLabelsSinceConnect = false;
         rt.lastSyncFailureMs = 0;
+        rt.rateLimitUntilMs = 0;
         rt.state.labelsWarning = null;
         rt.state.pairingCode = null;
         rt.state.qr = null;
@@ -780,6 +784,14 @@ export async function resolveLeadChatKeys(
   );
 }
 
+function isRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { output?: { statusCode?: number }; data?: number; message?: string };
+  if (e.output?.statusCode === 429 || e.data === 429) return true;
+  const msg = typeof e.message === "string" ? e.message : String(err);
+  return /rate[-_\s]*overlimit|too many requests|429/i.test(msg);
+}
+
 export async function syncLatestLabelsIncremental(
   accountId: number,
   force = false
@@ -795,62 +807,70 @@ export async function syncLatestLabelsIncremental(
     return false;
   }
 
+  if (rt.rateLimitUntilMs > Date.now()) {
+    return false;
+  }
+
   if (rt.incrementalSyncPromise) {
     return rt.incrementalSyncPromise;
   }
   if (!rt.hasSyncedLabelsSinceConnect && rt.lastSyncFailureMs > 0 && Date.now() - rt.lastSyncFailureMs < 25_000) {
     return false;
   }
-  if (!force && rt.hasSyncedLabelsSinceConnect && Date.now() - rt.lastIncrementalSyncMs < 3000) {
+  if (rt.hasSyncedLabelsSinceConnect && Date.now() - rt.lastIncrementalSyncMs < (force ? 3000 : 10_000)) {
     return true;
   }
 
   rt.incrementalSyncPromise = (async () => {
+    const existingVersion = rt.authKeys
+      ? (await rt.authKeys.get("app-state-sync-version", ["regular"]))?.regular
+      : null;
+    const needsFullSnapshot = !existingVersion;
     const buffer: Array<{ chatKeys: string[]; labelId: string }> = [];
-    rt.pendingSnapshotBuffer = buffer;
-    try {
-      if (rt.authKeys) {
-        await rt.authKeys.set({
-          "app-state-sync-version": { regular: null },
-        });
-      }
+    if (needsFullSnapshot) {
+      rt.pendingSnapshotBuffer = buffer;
+    }
 
+    try {
+      const timeoutMs = needsFullSnapshot ? 20_000 : 12_000;
       const timedOut = await Promise.race([
-        rt.sock!.resyncAppState(["regular"], true).then(() => false),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 20_000)),
+        rt.sock!.resyncAppState(["regular"], needsFullSnapshot).then(() => false),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(true), timeoutMs)),
       ]);
 
       if (timedOut) {
-        logger.warn({ accountId }, "Live label snapshot sync timed out");
+        logger.warn({ accountId, needsFullSnapshot }, "Live label sync timed out");
         return false;
       }
 
-      // Wait for all in-flight labels.association handlers to finish resolving JIDs before swapping DB
+      // Wait for all in-flight labels.association handlers to finish resolving JIDs before swapping/syncing DB
       if (rt.pendingAssociationTasks.size > 0) {
         await Promise.allSettled(Array.from(rt.pendingAssociationTasks));
       }
 
-      // Verify Baileys actually decoded 'regular' app-state instead of parking it in blockedCollections
-      if (rt.authKeys && buffer.length === 0) {
-        const versionCheck = await rt.authKeys.get("app-state-sync-version", ["regular"]);
-        if (!versionCheck?.regular) {
-          rt.lastSyncFailureMs = Date.now();
-          rt.state.labelsWarning =
-            "Kunci label WhatsApp dari HP utama belum lengkap/terblokir, sehingga kontak ditahan di Pending agar tidak bocor. Buka WhatsApp di HP utama atau klik Putuskan lalu scan ulang QR.";
-          emitState(rt);
-          logger.warn(
-            { accountId },
-            "WA 'regular' app-state collection did not produce a sync version (key missing/blocked) — keeping leads pending"
-          );
-          return false;
+      if (needsFullSnapshot) {
+        // Verify Baileys actually decoded 'regular' app-state instead of parking it in blockedCollections
+        if (rt.authKeys && buffer.length === 0) {
+          const versionCheck = await rt.authKeys.get("app-state-sync-version", ["regular"]);
+          if (!versionCheck?.regular) {
+            rt.lastSyncFailureMs = Date.now();
+            rt.state.labelsWarning =
+              "Kunci label WhatsApp dari HP utama belum lengkap/terblokir, sehingga kontak ditahan di Pending agar tidak bocor. Buka WhatsApp di HP utama atau klik Putuskan lalu scan ulang QR.";
+            emitState(rt);
+            logger.warn(
+              { accountId },
+              "WA 'regular' app-state collection did not produce a sync version (key missing/blocked) — keeping leads pending"
+            );
+            return false;
+          }
         }
-      }
 
-      // Atomically replace account label associations only after full snapshot succeeds
-      rt.pendingSnapshotBuffer = null;
-      labelRepo.clearAccountAssociations(accountId);
-      for (const item of buffer) {
-        labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
+        // Atomically replace account label associations only after initial full snapshot succeeds
+        rt.pendingSnapshotBuffer = null;
+        labelRepo.clearAccountAssociations(accountId);
+        for (const item of buffer) {
+          labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
+        }
       }
 
       const existingLeads = leadRepo.listByAccount(accountId);
@@ -864,6 +884,7 @@ export async function syncLatestLabelsIncremental(
       }
       rt.lastIncrementalSyncMs = Date.now();
       rt.lastSyncFailureMs = 0;
+      rt.rateLimitUntilMs = 0;
       rt.hasSyncedLabelsSinceConnect = true;
       if (rt.state.labelsWarning) {
         rt.state.labelsWarning = null;
@@ -871,7 +892,15 @@ export async function syncLatestLabelsIncremental(
       }
       return true;
     } catch (err) {
-      logger.debug({ err, accountId }, "Live label snapshot sync failed");
+      if (isRateLimitError(err)) {
+        rt.rateLimitUntilMs = Date.now() + 60_000;
+        rt.state.labelsWarning =
+          "WhatsApp membatasi sementara sinkronisasi label (rate limit). Akan dicoba otomatis dalam 1 menit.";
+        emitState(rt);
+        logger.warn({ accountId }, "WA app-state rate-overlimit; backing off 60s");
+      } else {
+        logger.debug({ err, accountId }, "Live label sync failed");
+      }
       return false;
     } finally {
       rt.pendingSnapshotBuffer = null;
@@ -887,33 +916,67 @@ export async function syncAccountWaLabels(accountId: number): Promise<void> {
   if (!rt.sock || rt.state.status !== "connected") {
     throw new Error("WhatsApp nomor ini belum terhubung");
   }
-  // Clear app-state-sync-version for all collections (labels live in 'regular') so Baileys fetches a full snapshot
-  if (rt.authKeys) {
-    const clearMap: Record<string, null> = {};
-    for (const name of ALL_WA_PATCH_NAMES) {
-      clearMap[name] = null;
-    }
-    await rt.authKeys.set({
-      "app-state-sync-version": clearMap,
-    });
+  if (rt.rateLimitUntilMs > Date.now()) {
+    throw new Error(
+      "WhatsApp sedang membatasi permintaan sinkronisasi (rate limit). Tunggu ±1 menit lalu coba lagi."
+    );
   }
-  labelRepo.clearAccountAssociations(accountId);
-  await rt.sock.resyncAppState(ALL_WA_PATCH_NAMES, true);
+  if (rt.incrementalSyncPromise) {
+    await rt.incrementalSyncPromise;
+  }
 
-  // Also sync any existing leads in DB against newly populated wa_chat_labels
-  const existingLeads = leadRepo.listByAccount(accountId);
-  for (const lead of existingLeads) {
-    const { canonicalJid, phone } = await resolveCanonicalJidAndPhone(rt, lead.jid);
-    labelRepo.syncLabelsForLead(accountId, lead.id, [
-      lead.jid,
-      canonicalJid,
-      phone,
-      lead.phone,
-    ]);
-    if (ioRef) {
-      const labels = labelRepo.getForLead(lead.id);
-      ioRef.emit("lead:updated", { accountId, lead: { ...lead, labels } });
+  const buffer: Array<{ chatKeys: string[]; labelId: string }> = [];
+  rt.pendingSnapshotBuffer = buffer;
+  try {
+    // Incremental resync by default to avoid triggering WhatsApp rate-overlimit on large accounts;
+    // only request full snapshot if regular version doesn't exist yet.
+    const existingVersion = rt.authKeys
+      ? (await rt.authKeys.get("app-state-sync-version", ["regular"]))?.regular
+      : null;
+    const needsFullSnapshot = !existingVersion;
+    if (!needsFullSnapshot) {
+      rt.pendingSnapshotBuffer = null;
     }
+
+    await rt.sock.resyncAppState(
+      needsFullSnapshot ? ALL_WA_PATCH_NAMES : ["regular"],
+      needsFullSnapshot
+    );
+
+    if (rt.pendingAssociationTasks.size > 0) {
+      await Promise.allSettled(Array.from(rt.pendingAssociationTasks));
+    }
+
+    if (needsFullSnapshot) {
+      rt.pendingSnapshotBuffer = null;
+      labelRepo.clearAccountAssociations(accountId);
+      for (const item of buffer) {
+        labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
+      }
+    }
+
+    // Sync any existing leads in DB against wa_chat_labels
+    const existingLeads = leadRepo.listByAccount(accountId);
+    for (const lead of existingLeads) {
+      const chatKeys = await resolveLeadChatKeys(accountId, lead.jid, lead.phone);
+      labelRepo.syncLabelsForLead(accountId, lead.id, chatKeys);
+      if (ioRef) {
+        const labels = labelRepo.getForLead(lead.id);
+        ioRef.emit("lead:updated", { accountId, lead: { ...lead, labels } });
+      }
+    }
+    rt.lastIncrementalSyncMs = Date.now();
+    rt.hasSyncedLabelsSinceConnect = true;
+  } catch (err) {
+    if (isRateLimitError(err)) {
+      rt.rateLimitUntilMs = Date.now() + 60_000;
+      throw new Error(
+        "WhatsApp membatasi sementara sinkronisasi label (rate limit). Tunggu ±1 menit lalu coba lagi."
+      );
+    }
+    throw err;
+  } finally {
+    rt.pendingSnapshotBuffer = null;
   }
 }
 
@@ -979,6 +1042,7 @@ export async function disconnectWhatsApp(accountId: number): Promise<void> {
   rt.connectedAtMs = 0;
   rt.hasSyncedLabelsSinceConnect = false;
   rt.lastSyncFailureMs = 0;
+  rt.rateLimitUntilMs = 0;
   rt.requestedSyncKeys.clear();
   rt.state.status = "disconnected";
   rt.state.qr = null;

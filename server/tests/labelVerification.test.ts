@@ -85,7 +85,7 @@ test("blocked regular collection (no app-state-sync-version) returns false and p
   labelRepo.upsert({ accountId: acc.id, id: "7", name: "Order baru", color: 1, deleted: false });
   labelRepo.setChatLabel(acc.id, ["628111111111@s.whatsapp.net", "628111111111"], "7", true);
 
-  const store: Record<string, unknown> = { regular: { version: 5 } };
+  const store: Record<string, unknown> = {};
   __configureRuntimeForTest(acc.id, {
     status: "connected",
     connectedAtMs: Date.now() - 10_000,
@@ -110,6 +110,34 @@ test("blocked regular collection (no app-state-sync-version) returns false and p
   assert.equal(isAccountLabelsReady(acc.id), false);
   // Existing wa_chat_labels must NOT be wiped
   assert.equal(labelRepo.hasChatLabel(acc.id, ["628111111111"]), true);
+});
+
+test("incremental sync (existing regular version) does NOT wipe wa_chat_labels or request full snapshot", async () => {
+  const acc = accountRepo.create("Incremental Test");
+  labelRepo.upsert({ accountId: acc.id, id: "7", name: "Order baru", color: 1, deleted: false });
+  labelRepo.setChatLabel(acc.id, ["628555444333@s.whatsapp.net", "628555444333"], "7", true);
+
+  let calledWithInitialSync: boolean | null = null;
+  __configureRuntimeForTest(acc.id, {
+    status: "connected",
+    connectedAtMs: Date.now() - 10_000,
+    hasSyncedLabelsSinceConnect: false,
+    authKeys: {
+      get: async () => ({ regular: { version: 9214 } }),
+      set: async () => {},
+    } as never,
+    sock: {
+      authState: { creds: { myAppStateKeyId: "key-1" } },
+      resyncAppState: async (_collections: string[], isInitial: boolean) => {
+        calledWithInitialSync = isInitial;
+      },
+    } as never,
+  });
+
+  const synced = await syncLatestLabelsIncremental(acc.id, true);
+  assert.equal(synced, true);
+  assert.equal(calledWithInitialSync, false);
+  assert.equal(labelRepo.hasChatLabel(acc.id, ["628555444333"]), true);
 });
 
 test("labeled lead via :0 PN or @lid is moved to DONE and never enters ACTIVE", async () => {

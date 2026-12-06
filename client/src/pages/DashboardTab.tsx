@@ -188,7 +188,7 @@ export function DashboardTab({
       ).length,
       LABELED: leads.filter((l) => (l.labels?.length ?? 0) > 0).length,
       PAUSED: leads.filter((l) => Boolean(l.is_paused)).length,
-      DONE: leads.filter((l) => l.status === "DONE").length,
+      DONE: leads.filter((l) => l.status === "DONE" && (l.labels?.length ?? 0) === 0).length,
     }),
     [leads, skipLabeled]
   );
@@ -208,7 +208,7 @@ export function DashboardTab({
       }
       if (filter === "LABELED" && (l.labels?.length ?? 0) === 0) return false;
       if (filter === "PAUSED" && !l.is_paused) return false;
-      if (filter === "DONE" && l.status !== "DONE") return false;
+      if (filter === "DONE" && (l.status !== "DONE" || (l.labels?.length ?? 0) > 0)) return false;
 
       if (stepFilter !== "all" && String(l.followup_step) !== stepFilter) {
         return false;
