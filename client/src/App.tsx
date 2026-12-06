@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   Bot,
@@ -54,7 +54,11 @@ export function App() {
   const [overview, setOverview] = useState<AccountOverview | null>(null);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [logs, setLogs] = useState<FollowUpLog[]>([]);
+  const [queueFilter, setQueueFilter] = useState<
+    "ALL" | "PENDING" | "ACTIVE" | "LABELED" | "PAUSED" | "DONE"
+  >("ACTIVE");
   const [selectedLeadId, setSelectedLeadId] = useState<number | null>(null);
+  const activeLoadSeqRef = useRef(0);
   const [toast, setToast] = useState<{ msg: string; type: "ok" | "err" } | null>(null);
   const [toggling, setToggling] = useState(false);
 
@@ -72,12 +76,21 @@ export function App() {
     setTimeout(() => setToast(null), 3500);
   }, []);
 
-  const navigateToAccount = useCallback((id: number) => {
-    window.location.hash = `#/account/${id}`;
-    setRoute({ mode: "account", accountId: id });
-    setSelectedLeadId(null);
-    setMobileMenuOpen(false);
-  }, []);
+  const navigateToAccount = useCallback(
+    (id: number) => {
+      window.location.hash = `#/account/${id}`;
+      if (route.mode !== "account" || route.accountId !== id) {
+        activeLoadSeqRef.current += 1;
+        setOverview(null);
+        setLeads([]);
+        setLogs([]);
+        setSelectedLeadId(null);
+      }
+      setRoute({ mode: "account", accountId: id });
+      setMobileMenuOpen(false);
+    },
+    [route]
+  );
 
   const navigateToGlobalAi = useCallback(() => {
     window.location.hash = "#/global-ai";
@@ -110,21 +123,21 @@ export function App() {
     }
   }, [navigateToAccount, route]);
 
+  const activeAccountId = route.mode === "account" ? route.accountId : null;
+
   const loadActiveAccountData = useCallback(async () => {
-    if (route.mode !== "account") return;
-    try {
-      const [ov, ld, lg] = await Promise.all([
-        api.getOverview(route.accountId),
-        api.getLeads(route.accountId),
-        api.getLogs(route.accountId, 200),
-      ]);
-      setOverview(ov);
-      setLeads(ld.leads);
-      setLogs(lg.logs);
-    } catch {
-      // ignore
-    }
-  }, [route]);
+    if (activeAccountId === null) return;
+    const seq = ++activeLoadSeqRef.current;
+    const [ovRes, ldRes, lgRes] = await Promise.allSettled([
+      api.getOverview(activeAccountId),
+      api.getLeads(activeAccountId),
+      api.getLogs(activeAccountId, 200),
+    ]);
+    if (seq !== activeLoadSeqRef.current) return;
+    if (ovRes.status === "fulfilled") setOverview(ovRes.value);
+    if (ldRes.status === "fulfilled") setLeads(ldRes.value.leads);
+    if (lgRes.status === "fulfilled") setLogs(lgRes.value.logs);
+  }, [activeAccountId]);
 
   useEffect(() => {
     void loadAccounts();
@@ -133,6 +146,17 @@ export function App() {
   useEffect(() => {
     void loadActiveAccountData();
   }, [loadActiveAccountData]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void loadAccounts();
+        void loadActiveAccountData();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [loadAccounts, loadActiveAccountData]);
 
   useEffect(() => {
     const socket = getSocket();
@@ -680,6 +704,8 @@ export function App() {
                   overview={overview}
                   leads={leads}
                   rules={rules}
+                  filter={queueFilter}
+                  onFilterChange={setQueueFilter}
                   onRefresh={() => {
                     void loadAccounts();
                     void loadActiveAccountData();

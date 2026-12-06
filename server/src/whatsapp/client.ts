@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { Boom } from "@hapi/boom";
 import makeWASocket, {
-  ALL_WA_PATCH_NAMES,
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -43,6 +42,7 @@ interface AccountRuntime {
   consecutive405Count: number;
   sentByBotIds: Set<string>;
   lastIncrementalSyncMs: number;
+  lastManualSyncMs: number;
   lastSyncFailureMs: number;
   rateLimitUntilMs: number;
   incrementalSyncPromise: Promise<boolean> | null;
@@ -70,6 +70,7 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
       consecutive405Count: 0,
       sentByBotIds: new Set<string>(),
       lastIncrementalSyncMs: 0,
+      lastManualSyncMs: 0,
       lastSyncFailureMs: 0,
       rateLimitUntilMs: 0,
       incrementalSyncPromise: null,
@@ -651,8 +652,18 @@ export async function startWhatsAppForAccount(
           labelRepo.detachFromLead(lead.id, association.labelId);
         }
 
+        const acc = accountRepo.findById(rt.accountId);
+        const skipLabeled = acc ? acc.skip_labeled_leads !== 0 : true;
         const labels = labelRepo.getForLead(lead.id);
-        io.emit("lead:updated", { accountId: rt.accountId, lead: { ...lead, labels } });
+        let updatedLead = lead;
+        if (
+          skipLabeled &&
+          labels.length > 0 &&
+          (lead.status === "ACTIVE" || lead.status === "PENDING")
+        ) {
+          updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? lead;
+        }
+        io.emit("lead:updated", { accountId: rt.accountId, lead: { ...updatedLead, labels } });
       })().finally(() => {
         rt.pendingAssociationTasks.delete(task);
       });
@@ -873,13 +884,33 @@ export async function syncLatestLabelsIncremental(
         }
       }
 
+      const acc = accountRepo.findById(accountId);
+      const skipLabeled = acc ? acc.skip_labeled_leads !== 0 : true;
       const existingLeads = leadRepo.listByAccount(accountId);
       for (const lead of existingLeads) {
+        const prevLabelKey = (lead.labels ?? [])
+          .map((l) => l.id)
+          .sort()
+          .join(",");
         const chatKeys = await resolveLeadChatKeys(accountId, lead.jid, lead.phone);
         labelRepo.syncLabelsForLead(accountId, lead.id, chatKeys);
-        if (ioRef) {
-          const labels = labelRepo.getForLead(lead.id);
-          ioRef.emit("lead:updated", { accountId, lead: { ...lead, labels } });
+        const labels = labelRepo.getForLead(lead.id);
+        const nextLabelKey = labels
+          .map((l) => l.id)
+          .sort()
+          .join(",");
+        let updatedLead = lead;
+        let statusChanged = false;
+        if (
+          skipLabeled &&
+          labels.length > 0 &&
+          (lead.status === "ACTIVE" || lead.status === "PENDING")
+        ) {
+          updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? lead;
+          statusChanged = updatedLead.status !== lead.status;
+        }
+        if (ioRef && (prevLabelKey !== nextLabelKey || statusChanged)) {
+          ioRef.emit("lead:updated", { accountId, lead: { ...updatedLead, labels } });
         }
       }
       rt.lastIncrementalSyncMs = Date.now();
@@ -921,6 +952,9 @@ export async function syncAccountWaLabels(accountId: number): Promise<void> {
       "WhatsApp sedang membatasi permintaan sinkronisasi (rate limit). Tunggu ±1 menit lalu coba lagi."
     );
   }
+  if (Date.now() - rt.lastManualSyncMs < 20_000) {
+    throw new Error("Tunggu ±20 detik sebelum sinkronisasi manual ulang.");
+  }
   if (rt.incrementalSyncPromise) {
     await rt.incrementalSyncPromise;
   }
@@ -928,34 +962,25 @@ export async function syncAccountWaLabels(accountId: number): Promise<void> {
   const buffer: Array<{ chatKeys: string[]; labelId: string }> = [];
   rt.pendingSnapshotBuffer = buffer;
   try {
-    // Incremental resync by default to avoid triggering WhatsApp rate-overlimit on large accounts;
-    // only request full snapshot if regular version doesn't exist yet.
-    const existingVersion = rt.authKeys
-      ? (await rt.authKeys.get("app-state-sync-version", ["regular"]))?.regular
-      : null;
-    const needsFullSnapshot = !existingVersion;
-    if (!needsFullSnapshot) {
-      rt.pendingSnapshotBuffer = null;
+    if (rt.authKeys) {
+      await rt.authKeys.set({
+        "app-state-sync-version": { regular: null },
+      });
     }
 
-    await rt.sock.resyncAppState(
-      needsFullSnapshot ? ALL_WA_PATCH_NAMES : ["regular"],
-      needsFullSnapshot
-    );
+    await rt.sock.resyncAppState(["regular"], true);
 
     if (rt.pendingAssociationTasks.size > 0) {
       await Promise.allSettled(Array.from(rt.pendingAssociationTasks));
     }
 
-    if (needsFullSnapshot) {
-      rt.pendingSnapshotBuffer = null;
-      labelRepo.clearAccountAssociations(accountId);
-      for (const item of buffer) {
-        labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
-      }
+    rt.pendingSnapshotBuffer = null;
+    labelRepo.clearAccountAssociations(accountId);
+    for (const item of buffer) {
+      labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
     }
 
-    // Sync any existing leads in DB against wa_chat_labels
+    // Sync all existing leads (including DONE/Selesai) against wa_chat_labels
     const existingLeads = leadRepo.listByAccount(accountId);
     for (const lead of existingLeads) {
       const chatKeys = await resolveLeadChatKeys(accountId, lead.jid, lead.phone);
@@ -965,6 +990,7 @@ export async function syncAccountWaLabels(accountId: number): Promise<void> {
         ioRef.emit("lead:updated", { accountId, lead: { ...lead, labels } });
       }
     }
+    rt.lastManualSyncMs = Date.now();
     rt.lastIncrementalSyncMs = Date.now();
     rt.hasSyncedLabelsSinceConnect = true;
   } catch (err) {

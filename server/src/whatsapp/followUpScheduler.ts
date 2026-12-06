@@ -233,10 +233,12 @@ export async function verifyPendingLeadsForAccount(
   const skipLabeled = account.skip_labeled_leads !== 0;
   const pendingLeads = leadRepo.listPendingByAccount(account.id);
 
-  // Always ensure live labels are synced after connect (and whenever pending leads exist)
+  // Always ensure live labels are synced after connect (and periodically incremental-sync for DONE/ACTIVE leads)
   if (!isAccountLabelsReady(account.id) || pendingLeads.length > 0) {
     const synced = await syncLatestLabelsIncremental(account.id, true);
     if (!synced) return false;
+  } else {
+    await syncLatestLabelsIncremental(account.id, false);
   }
 
   for (const lead of pendingLeads) {

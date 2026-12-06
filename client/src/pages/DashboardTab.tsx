@@ -21,11 +21,15 @@ import { LeadAvatar } from "../components/LeadAvatar";
 import { api } from "../services/api";
 import type { Account, AccountOverview, FollowUpLayerRule, Lead } from "../types";
 
+type QueueFilterType = "ALL" | "PENDING" | "ACTIVE" | "LABELED" | "PAUSED" | "DONE";
+
 interface DashboardTabProps {
   accountId: number;
   overview: AccountOverview | null;
   leads: Lead[];
   rules: FollowUpLayerRule[];
+  filter?: QueueFilterType;
+  onFilterChange?: (next: QueueFilterType) => void;
   onRefresh: () => void;
   onOpenChat: (leadId: number) => void;
   onGoToSettings: () => void;
@@ -131,13 +135,20 @@ export function DashboardTab({
   overview,
   leads,
   rules,
+  filter: controlledFilter,
+  onFilterChange,
   onRefresh,
   onOpenChat,
   onGoToSettings,
   onNotify,
 }: DashboardTabProps) {
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<"ALL" | "PENDING" | "ACTIVE" | "LABELED" | "PAUSED" | "DONE">("ACTIVE");
+  const [internalFilter, setInternalFilter] = useState<QueueFilterType>("ACTIVE");
+  const filter = controlledFilter ?? internalFilter;
+  const setFilter = (next: QueueFilterType) => {
+    if (onFilterChange) onFilterChange(next);
+    else setInternalFilter(next);
+  };
   const [sortBy, setSortBy] = useState<SortKey>("latest");
   const [stepFilter, setStepFilter] = useState<string>("all");
   const [labelFilter, setLabelFilter] = useState<string>("all");
