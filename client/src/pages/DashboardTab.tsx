@@ -48,6 +48,11 @@ function parseSqliteUtcMs(isoLike: string | null | undefined): number | null {
 
 function formatDurationMinutes(minutes: number): string {
   if (minutes < 60) return `${minutes} mnt`;
+  if (minutes >= 1440) {
+    const d = Math.floor(minutes / 1440);
+    const h = Math.floor((minutes % 1440) / 60);
+    return h > 0 ? `${d}h ${h}j` : `${d} hari`;
+  }
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
   return m > 0 ? `${h}j ${m}m` : `${h} jam`;
@@ -162,7 +167,13 @@ export function DashboardTab({
   const [adding, setAdding] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [confirmDeleteLead, setConfirmDeleteLead] = useState<Lead | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [accountId, filter]);
 
   useEffect(() => {
     const timer = setInterval(() => setNowTick(Date.now()), 15_000);
@@ -335,6 +346,55 @@ export function DashboardTab({
       onNotify(err instanceof Error ? err.message : "Aksi gagal", "err");
     } finally {
       setBusyId(null);
+    }
+  }
+
+  const allPageSelected =
+    paginatedLeads.length > 0 && paginatedLeads.every((l) => selectedIds.has(l.id));
+
+  function toggleSelectLead(id: number) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectPage() {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allPageSelected) {
+        for (const l of paginatedLeads) next.delete(l.id);
+      } else {
+        for (const l of paginatedLeads) next.add(l.id);
+      }
+      return next;
+    });
+  }
+
+  async function runBulkAction(
+    action: "pause" | "resume" | "done" | "activate" | "reset" | "delete",
+    label: string
+  ) {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    if (
+      action === "delete" &&
+      !window.confirm(`Hapus ${ids.length} kontak terpilih beserta semua riwayat chat-nya?`)
+    ) {
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const res = await api.bulkLeadsAction(accountId, ids, action);
+      setSelectedIds(new Set());
+      onNotify(`${res.affected} kontak berhasil ${label}`);
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Aksi massal gagal", "err");
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -520,6 +580,83 @@ export function DashboardTab({
         )}
       </div>
 
+      {/* Bulk Action Toolbar */}
+      {selectedIds.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/90 px-4 py-2.5 text-xs shadow-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono-num rounded-lg bg-emerald-600 px-2.5 py-1 font-bold text-white">
+              {selectedIds.size} dipilih
+            </span>
+            {allPageSelected && processedLeads.length > selectedIds.size && processedLeads.length <= 500 && (
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set(processedLeads.map((l) => l.id)))}
+                className="font-semibold text-emerald-800 underline hover:text-emerald-950"
+              >
+                Pilih semua {processedLeads.length} kontak di filter ini
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-zinc-600 hover:text-zinc-900"
+            >
+              Batal
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("pause", "dijeda")}
+              className="btn-tactile rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+            >
+              Jeda
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("resume", "dilanjutkan")}
+              className="btn-tactile rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+            >
+              Lanjutkan
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("activate", "diaktifkan")}
+              className="btn-tactile rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+            >
+              Aktifkan
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("done", "ditandai selesai")}
+              className="btn-tactile rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+            >
+              Tandai Selesai
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("reset", "direset ke Layer 1")}
+              className="btn-tactile rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+            >
+              Reset Layer
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("delete", "dihapus")}
+              className="btn-tactile rounded-lg border border-red-200 bg-white px-2.5 py-1.5 font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50"
+            >
+              Hapus
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Data Table / List */}
       <div className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-xs">
         {paginatedLeads.length === 0 ? (
@@ -550,6 +687,15 @@ export function DashboardTab({
               <table className="w-full border-collapse text-left">
                 <thead>
                   <tr className="border-b border-zinc-200/80 bg-zinc-50/80 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    <th className="w-10 px-3 py-3 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allPageSelected}
+                        onChange={toggleSelectPage}
+                        aria-label="Pilih semua di halaman"
+                        className="h-4 w-4 cursor-pointer rounded border-zinc-300 accent-emerald-600"
+                      />
+                    </th>
                     <th className="px-4 py-3">Kontak</th>
                     <th className="px-4 py-3">Pesan Terakhir</th>
                     <th className="px-4 py-3">Status & Jadwal</th>
@@ -565,7 +711,21 @@ export function DashboardTab({
                     const isLabeledSkipped = skipLabeled && (lead.labels?.length ?? 0) > 0;
 
                     return (
-                      <tr key={lead.id} className="transition hover:bg-zinc-50/80">
+                      <tr
+                        key={lead.id}
+                        className={`transition ${
+                          selectedIds.has(lead.id) ? "bg-emerald-50/50" : "hover:bg-zinc-50/80"
+                        }`}
+                      >
+                        <td className="px-3 py-3 text-center align-middle">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(lead.id)}
+                            onChange={() => toggleSelectLead(lead.id)}
+                            aria-label={`Pilih ${displayName}`}
+                            className="h-4 w-4 cursor-pointer rounded border-zinc-300 accent-emerald-600"
+                          />
+                        </td>
                         <td className="px-4 py-3 align-middle">
                           <div className="flex items-center gap-2.5">
                             <LeadAvatar
@@ -762,6 +922,17 @@ export function DashboardTab({
 
             {/* Mobile Card List */}
             <div className="divide-y divide-zinc-100 lg:hidden">
+              <div className="flex items-center justify-between bg-zinc-50/80 px-4 py-2 text-xs text-zinc-600">
+                <label className="inline-flex cursor-pointer items-center gap-2 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={allPageSelected}
+                    onChange={toggleSelectPage}
+                    className="h-4 w-4 rounded border-zinc-300 accent-emerald-600"
+                  />
+                  Pilih semua di halaman ({paginatedLeads.length})
+                </label>
+              </div>
               {paginatedLeads.map((lead) => {
                 const displayName = lead.custom_name || lead.push_name || "Tanpa Nama";
                 const isBusy = busyId === lead.id;
@@ -769,8 +940,18 @@ export function DashboardTab({
                 const isLabeledSkipped = skipLabeled && (lead.labels?.length ?? 0) > 0;
 
                 return (
-                  <div key={lead.id} className="space-y-3 p-4">
+                  <div
+                    key={lead.id}
+                    className={`space-y-3 p-4 ${selectedIds.has(lead.id) ? "bg-emerald-50/50" : ""}`}
+                  >
                     <div className="flex items-start gap-3">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(lead.id)}
+                        onChange={() => toggleSelectLead(lead.id)}
+                        aria-label={`Pilih ${displayName}`}
+                        className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-zinc-300 accent-emerald-600"
+                      />
                       <LeadAvatar name={displayName} avatarUrl={lead.profile_pic_url} />
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">

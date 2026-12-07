@@ -19,11 +19,19 @@ const DELAY_PRESETS = [
   { label: "3j", value: 180 },
   { label: "6j", value: 360 },
   { label: "12j", value: 720 },
-  { label: "24j", value: 1440 },
+  { label: "1h", value: 1440 },
+  { label: "2h", value: 2880 },
+  { label: "3h", value: 4320 },
+  { label: "7h", value: 10080 },
 ];
 
 function formatDelayLabel(minutes: number): string {
   if (minutes < 60) return `${minutes} menit`;
+  if (minutes >= 1440) {
+    const d = Math.floor(minutes / 1440);
+    const remH = Math.floor((minutes % 1440) / 60);
+    return remH > 0 ? `${d} hari ${remH} jam` : `${d} hari`;
+  }
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
   return m > 0 ? `${h} jam ${m} mnt` : `${h} jam`;
@@ -65,7 +73,7 @@ export function RulesTab({ accountId, rules, hasLlmKey, onSaved, onNotify }: Rul
 
   function addLayer() {
     const lastDelay = draft[draft.length - 1]?.delayMinutes ?? 30;
-    const nextDelay = Math.min(1440, lastDelay + 60);
+    const nextDelay = Math.min(10080, lastDelay + 60);
     setDraft([
       ...draft,
       {
@@ -145,7 +153,7 @@ export function RulesTab({ accountId, rules, hasLlmKey, onSaved, onNotify }: Rul
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-base font-bold text-zinc-900">
-              Alur Follow-Up Bertahap (Maks 24 Jam)
+              Alur Follow-Up Bertahap (Maks 7 Hari / 1 Minggu)
             </h2>
             {hasUnsavedChanges && (
               <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
@@ -235,11 +243,11 @@ export function RulesTab({ accountId, rules, hasLlmKey, onSaved, onNotify }: Rul
                       <input
                         type="number"
                         min={1}
-                        max={1440}
+                        max={10080}
                         value={rule.delayMinutes}
                         onChange={(e) =>
                           updateLayer(idx, {
-                            delayMinutes: Math.min(1440, Math.max(1, Number(e.target.value) || 1)),
+                            delayMinutes: Math.min(10080, Math.max(1, Number(e.target.value) || 1)),
                           })
                         }
                         className="font-mono-num w-20 rounded-lg border border-zinc-300 px-2.5 py-1 text-sm font-medium focus:border-emerald-600 focus:outline-none"

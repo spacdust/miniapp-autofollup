@@ -119,6 +119,15 @@ export const api = {
     request<{ ok: boolean }>(`/api/accounts/${accountId}/leads/${leadId}`, {
       method: "DELETE",
     }),
+  bulkLeadsAction: (
+    accountId: number,
+    leadIds: number[],
+    action: "pause" | "resume" | "done" | "activate" | "reset" | "delete"
+  ) =>
+    request<{ ok: boolean; affected: number }>(`/api/accounts/${accountId}/leads/bulk`, {
+      method: "POST",
+      body: JSON.stringify({ leadIds, action }),
+    }),
 
   // Per-account messages & follow-up
   getMessages: (accountId: number, leadId: number) =>

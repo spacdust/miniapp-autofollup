@@ -95,7 +95,8 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
 }
 
 function getAuthDir(accountId: number): string {
-  return path.join(env.rootDir, "data", "auth_info_baileys", `account-${accountId}`);
+  const base = process.env.AUTH_DIR || path.join(env.rootDir, "data", "auth_info_baileys");
+  return path.join(base, `account-${accountId}`);
 }
 
 function emitState(rt: AccountRuntime): void {
@@ -399,6 +400,7 @@ export async function startWhatsAppForAccount(
   io: SocketIOServer
 ): Promise<void> {
   ioRef = io;
+  if (process.env.DISABLE_AUTO_WA_CONNECT === "1") return;
   if (!accountRepo.findById(accountId)) return;
 
   const rt = getOrCreateRuntime(accountId);
@@ -421,6 +423,7 @@ export async function startWhatsAppForAccount(
     const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
     rt.authKeys = authState.keys;
     const version = await resolveWaVersion();
+    if (!accountRepo.findById(accountId) || !runtimes.has(accountId)) return;
 
     const socket = makeWASocket({
       version,
@@ -839,10 +842,15 @@ export async function syncLatestLabelsIncremental(
 
     try {
       const timeoutMs = needsFullSnapshot ? 20_000 : 12_000;
+      let syncTimer: ReturnType<typeof setTimeout> | null = null;
       const timedOut = await Promise.race([
         rt.sock!.resyncAppState(["regular"], needsFullSnapshot).then(() => false),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(true), timeoutMs)),
-      ]);
+        new Promise<boolean>((resolve) => {
+          syncTimer = setTimeout(() => resolve(true), timeoutMs);
+        }),
+      ]).finally(() => {
+        if (syncTimer) clearTimeout(syncTimer);
+      });
 
       if (timedOut) {
         logger.warn({ accountId, needsFullSnapshot }, "Live label sync timed out");
@@ -1057,7 +1065,7 @@ export async function disconnectWhatsApp(accountId: number): Promise<void> {
     try {
       await sock.logout();
     } catch {
-      sock.end(undefined);
+      sock.end?.(undefined);
     }
   }
   rt.connectedAtMs = 0;

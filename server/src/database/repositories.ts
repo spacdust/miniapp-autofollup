@@ -415,7 +415,7 @@ export const leadRepo = {
            AND l.is_paused = 0
            AND l.status = 'ACTIVE'
            AND l.last_message_at IS NOT NULL
-           AND l.last_message_at >= datetime('now', '-48 hours')
+           AND l.last_message_at >= datetime('now', '-14 days')
            ${senderFilter}
            ${labelFilter}`
       )
@@ -483,6 +483,51 @@ export const leadRepo = {
 
   deleteById(id: number): void {
     getDb().prepare("DELETE FROM leads WHERE id = ?").run(id);
+  },
+
+  bulkAction(
+    accountId: number,
+    leadIds: number[],
+    action: "pause" | "resume" | "done" | "activate" | "reset" | "delete"
+  ): number {
+    const cleanIds = Array.from(
+      new Set(leadIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))
+    );
+    if (cleanIds.length === 0) return 0;
+
+    const db = getDb();
+    const placeholders = cleanIds.map(() => "?").join(",");
+    let sql = "";
+    switch (action) {
+      case "pause":
+        sql = `UPDATE leads SET is_paused = 1, updated_at = datetime('now') WHERE account_id = ? AND id IN (${placeholders})`;
+        break;
+      case "resume":
+        sql = `UPDATE leads SET is_paused = 0, updated_at = datetime('now') WHERE account_id = ? AND id IN (${placeholders})`;
+        break;
+      case "done":
+        sql = `UPDATE leads SET status = 'DONE', updated_at = datetime('now') WHERE account_id = ? AND id IN (${placeholders})`;
+        break;
+      case "activate":
+        sql = `UPDATE leads SET status = 'ACTIVE', is_paused = 0, updated_at = datetime('now') WHERE account_id = ? AND id IN (${placeholders})`;
+        break;
+      case "reset":
+        sql = `UPDATE leads SET followup_step = 0, last_followup_at = NULL, status = 'ACTIVE', is_paused = 0, updated_at = datetime('now') WHERE account_id = ? AND id IN (${placeholders})`;
+        break;
+      case "delete":
+        sql = `DELETE FROM leads WHERE account_id = ? AND id IN (${placeholders})`;
+        break;
+    }
+
+    db.exec("BEGIN");
+    try {
+      const res = db.prepare(sql).run(accountId, ...cleanIds);
+      db.exec("COMMIT");
+      return Number(res.changes ?? 0);
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
   },
 };
 

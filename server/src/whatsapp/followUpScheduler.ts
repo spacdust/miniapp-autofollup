@@ -47,7 +47,7 @@ export function parseFollowUpRules(raw: string | undefined): FollowUpLayerRule[]
     return parsed
       .map((item, idx) => {
         const obj = item as Partial<FollowUpLayerRule>;
-        const delay = Math.min(1440, Math.max(1, Number(obj.delayMinutes ?? 30) || 30));
+        const delay = Math.min(10080, Math.max(1, Number(obj.delayMinutes ?? 30) || 30));
         const mode: "manual" | "ai" = obj.mode === "ai" ? "ai" : "manual";
         const message = String(obj.message ?? "").trim();
         const imageUrl = typeof obj.imageUrl === "string" ? obj.imageUrl.trim() : "";

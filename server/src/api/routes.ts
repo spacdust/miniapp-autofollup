@@ -101,6 +101,42 @@ export function createApiRouter(io: SocketIOServer): Router {
     });
   });
 
+  router.put("/settings/global", (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      llm_api_key?: string;
+      llm_base_url?: string;
+      llm_model?: string;
+      ai_queue_cooldown_ms?: number | string;
+    };
+    const updates: Record<string, string> = {};
+    if (typeof body.llm_api_key === "string" && !body.llm_api_key.includes("••••")) {
+      updates.llm_api_key = body.llm_api_key.trim();
+    }
+    if (typeof body.llm_base_url === "string" && body.llm_base_url.trim()) {
+      updates.llm_base_url = body.llm_base_url.trim();
+    }
+    if (typeof body.llm_model === "string" && body.llm_model.trim()) {
+      updates.llm_model = body.llm_model.trim();
+    }
+    if (body.ai_queue_cooldown_ms !== undefined) {
+      const ms = Math.min(60_000, Math.max(0, Number(body.ai_queue_cooldown_ms) || 0));
+      updates.ai_queue_cooldown_ms = String(ms);
+    }
+    if (Object.keys(updates).length > 0) {
+      settingsRepo.setMany(updates);
+    }
+    io.emit("global:updated", {});
+    const all = settingsRepo.getAll();
+    res.json({
+      llm_base_url: all.llm_base_url ?? "https://api.deepseek.com",
+      llm_model: all.llm_model ?? "deepseek-chat",
+      ai_queue_cooldown_ms: all.ai_queue_cooldown_ms ?? "1000",
+      llm_api_key_masked: maskApiKey(all.llm_api_key ?? ""),
+      has_llm_key: Boolean((all.llm_api_key ?? "").trim()),
+      aiQueueLength: getGlobalAiQueueLength(),
+    });
+  });
+
   router.post("/settings/global/models", async (req: Request, res: Response) => {
     const { apiKey, baseUrl } = (req.body ?? {}) as {
       apiKey?: string;
@@ -582,6 +618,39 @@ export function createApiRouter(io: SocketIOServer): Router {
       io.emit("lead:deleted", { accountId, leadId });
     }
     res.json({ ok: true });
+  });
+
+  router.post("/accounts/:accountId/leads/bulk", (req: Request, res: Response) => {
+    const accountId = Number(req.params.accountId);
+    if (!accountRepo.findById(accountId)) {
+      res.status(404).json({ error: "Akun tidak ditemukan" });
+      return;
+    }
+    const { leadIds, action } = (req.body ?? {}) as {
+      leadIds?: unknown[];
+      action?: string;
+    };
+    const allowedActions = new Set(["pause", "resume", "done", "activate", "reset", "delete"]);
+    if (!Array.isArray(leadIds) || leadIds.length === 0) {
+      res.status(400).json({ error: "Pilih minimal 1 kontak terlebih dahulu" });
+      return;
+    }
+    if (leadIds.length > 500) {
+      res.status(400).json({ error: "Maksimal 500 kontak per aksi massal" });
+      return;
+    }
+    if (!action || !allowedActions.has(action)) {
+      res.status(400).json({ error: "Aksi massal tidak valid" });
+      return;
+    }
+
+    const affected = leadRepo.bulkAction(
+      accountId,
+      leadIds.map(Number),
+      action as "pause" | "resume" | "done" | "activate" | "reset" | "delete"
+    );
+    io.emit("account:updated", { accountId });
+    res.json({ ok: true, affected });
   });
 
   // --- Per-Account Messages ---
