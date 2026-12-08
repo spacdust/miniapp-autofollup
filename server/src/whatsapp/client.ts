@@ -199,17 +199,19 @@ async function resolveCanonicalJidAndPhone(
     const cleanAlt = remoteJidAlt.replace(/:\d+@s\.whatsapp\.net$/, "@s.whatsapp.net");
     return { canonicalJid: cleanAlt, phone: extractPhoneFromJid(cleanAlt) };
   }
-  if (jid.endsWith("@lid") && rt.sock?.signalRepository?.lidMapping) {
+  const normalizedJid = jid.endsWith("@lid") ? jid.replace(/:\d+@lid$/, "@lid") : jid;
+  if (normalizedJid.endsWith("@lid") && rt.sock?.signalRepository?.lidMapping) {
     try {
-      const pnJid = await rt.sock.signalRepository.lidMapping.getPNForLID(jid);
+      const pnJid = await rt.sock.signalRepository.lidMapping.getPNForLID(normalizedJid);
       if (pnJid) {
-        return { canonicalJid: pnJid, phone: extractPhoneFromJid(pnJid) };
+        const cleanPn = pnJid.replace(/:\d+@s\.whatsapp\.net$/, "@s.whatsapp.net");
+        return { canonicalJid: cleanPn, phone: extractPhoneFromJid(cleanPn) };
       }
     } catch {
       // ignore fallback
     }
   }
-  return { canonicalJid: jid, phone: extractPhoneFromJid(jid) };
+  return { canonicalJid: normalizedJid, phone: extractPhoneFromJid(normalizedJid) };
 }
 
 async function fetchProfilePictureUrl(
@@ -447,7 +449,7 @@ export async function startWhatsAppForAccount(
       syncFullHistory: true,
       appStateMacVerification: {
         patch: false,
-        snapshot: true,
+        snapshot: false,
       },
     });
 
@@ -1028,6 +1030,10 @@ export async function syncAccountWaLabels(accountId: number): Promise<void> {
     for (const item of buffer) {
       labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
     }
+    logger.info(
+      { accountId, bufferedAssociations: buffer.length },
+      "Manual WA label snapshot decoded"
+    );
 
     // Sync all existing leads (including DONE/Selesai) against wa_chat_labels
     const acc = accountRepo.findById(accountId);
