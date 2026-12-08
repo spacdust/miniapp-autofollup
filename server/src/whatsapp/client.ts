@@ -449,7 +449,7 @@ export async function startWhatsAppForAccount(
       syncFullHistory: true,
       appStateMacVerification: {
         patch: false,
-        snapshot: false,
+        snapshot: true,
       },
     });
 
@@ -1025,10 +1025,21 @@ export async function syncAccountWaLabels(accountId: number): Promise<void> {
       await Promise.allSettled(Array.from(rt.pendingAssociationTasks));
     }
 
+    if (rt.authKeys && buffer.length === 0) {
+      const versionCheck = await rt.authKeys.get("app-state-sync-version", ["regular"]);
+      if (!versionCheck?.regular) {
+        throw new Error(
+          "Sinkronisasi snapshot label WA gagal/terblokir oleh kunci perangkat utama. Label lama tetap dipertahankan."
+        );
+      }
+    }
+
     rt.pendingSnapshotBuffer = null;
-    labelRepo.clearAccountAssociations(accountId);
-    for (const item of buffer) {
-      labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
+    if (buffer.length > 0) {
+      labelRepo.clearAccountAssociations(accountId);
+      for (const item of buffer) {
+        labelRepo.setChatLabel(accountId, item.chatKeys, item.labelId, true);
+      }
     }
     logger.info(
       { accountId, bufferedAssociations: buffer.length },
