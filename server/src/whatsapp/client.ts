@@ -636,7 +636,7 @@ export async function startWhatsAppForAccount(
     });
 
     socket.ev.on("labels.association", ({ association, type }) => {
-      if (association.type !== "label_jid") return;
+      if (association.type !== "label_jid" && association.type !== "label_message") return;
       rt.associationEventsCounter += 1;
       const snapshotBuffer = rt.pendingSnapshotBuffer;
       const isAttach = type === "add";
@@ -1030,13 +1030,23 @@ export async function syncAccountWaLabels(accountId: number): Promise<void> {
     }
 
     // Sync all existing leads (including DONE/Selesai) against wa_chat_labels
+    const acc = accountRepo.findById(accountId);
+    const skipLabeled = acc ? acc.skip_labeled_leads !== 0 : true;
     const existingLeads = leadRepo.listByAccount(accountId);
     for (const lead of existingLeads) {
       const chatKeys = await resolveLeadChatKeys(accountId, lead.jid, lead.phone);
       labelRepo.syncLabelsForLead(accountId, lead.id, chatKeys);
+      const labels = labelRepo.getForLead(lead.id);
+      let updatedLead = lead;
+      if (
+        skipLabeled &&
+        labels.length > 0 &&
+        (lead.status === "ACTIVE" || lead.status === "PENDING")
+      ) {
+        updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? lead;
+      }
       if (ioRef) {
-        const labels = labelRepo.getForLead(lead.id);
-        ioRef.emit("lead:updated", { accountId, lead: { ...lead, labels } });
+        ioRef.emit("lead:updated", { accountId, lead: { ...updatedLead, labels } });
       }
     }
     rt.lastManualSyncMs = Date.now();
