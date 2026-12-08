@@ -216,6 +216,7 @@ export async function sendFollowUpToLead(
 }
 
 const STARTUP_SETTLE_MS = 5_000;
+const PENDING_HOLD_MS = 10_000;
 let isTickRunning = false;
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 const inFlightLeadIds = new Set<number>();
@@ -241,6 +242,17 @@ export async function verifyPendingLeadsForAccount(
     await syncLatestLabelsIncremental(account.id, false);
   }
 
+  if (skipLabeled) {
+    for (const labeledLead of leadRepo.listActiveLabeledLeads(account.id)) {
+      const doneLead = leadRepo.setStatus(labeledLead.id, "DONE") ?? labeledLead;
+      io.emit("lead:updated", {
+        accountId: account.id,
+        lead: { ...doneLead, labels: labelRepo.getForLead(labeledLead.id) },
+      });
+    }
+  }
+
+  const nowMs = Date.now();
   for (const lead of pendingLeads) {
     const chatKeys = await resolveLeadChatKeys(account.id, lead.jid, lead.phone);
     labelRepo.syncLabelsForLead(account.id, lead.id, chatKeys);
@@ -248,8 +260,23 @@ export async function verifyPendingLeadsForAccount(
       labelRepo.getForLead(lead.id).length > 0 ||
       labelRepo.hasChatLabel(account.id, chatKeys);
 
-    const targetStatus = skipLabeled && hasLabel ? "DONE" : "ACTIVE";
-    const updated = leadRepo.setStatus(lead.id, targetStatus) ?? lead;
+    if (skipLabeled && hasLabel) {
+      const updated = leadRepo.setStatus(lead.id, "DONE") ?? lead;
+      io.emit("lead:updated", {
+        accountId: account.id,
+        lead: { ...updated, labels: labelRepo.getForLead(lead.id) },
+      });
+      continue;
+    }
+
+    // Maximize Pending gate: hold newly arrived/reset leads for at least 10s
+    // so late-arriving labels from the main phone are caught before entering Aktif
+    const updatedAtMs = parseSqliteUtcMs(lead.updated_at) ?? 0;
+    if (nowMs - updatedAtMs < PENDING_HOLD_MS) {
+      continue;
+    }
+
+    const updated = leadRepo.setStatus(lead.id, "ACTIVE") ?? lead;
     io.emit("lead:updated", {
       accountId: account.id,
       lead: { ...updated, labels: labelRepo.getForLead(lead.id) },
@@ -278,6 +305,16 @@ async function processAccountTick(account: Account, io: SocketIOServer): Promise
     return;
   }
   const candidates = leadRepo.listFollowUpCandidates(account.id, triggerMode, skipLabeled);
+  if (skipLabeled) {
+    for (const labeledLead of leadRepo.listActiveLabeledLeads(account.id)) {
+      const doneLead = leadRepo.setStatus(labeledLead.id, "DONE") ?? labeledLead;
+      io.emit("lead:updated", {
+        accountId: account.id,
+        lead: { ...doneLead, labels: labelRepo.getForLead(labeledLead.id) },
+      });
+    }
+  }
+
   const nowMs = Date.now();
 
   for (const lead of candidates) {

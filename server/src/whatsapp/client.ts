@@ -45,6 +45,7 @@ interface AccountRuntime {
   lastManualSyncMs: number;
   lastSyncFailureMs: number;
   rateLimitUntilMs: number;
+  associationEventsCounter: number;
   incrementalSyncPromise: Promise<boolean> | null;
   hasSyncedLabelsSinceConnect: boolean;
   connectedAtMs: number;
@@ -73,6 +74,7 @@ function getOrCreateRuntime(accountId: number): AccountRuntime {
       lastManualSyncMs: 0,
       lastSyncFailureMs: 0,
       rateLimitUntilMs: 0,
+      associationEventsCounter: 0,
       incrementalSyncPromise: null,
       hasSyncedLabelsSinceConnect: false,
       connectedAtMs: 0,
@@ -256,9 +258,10 @@ async function handleUpsertMessages(
       pushName,
     });
 
-    // Sync any persisted WA labels from device utama (matched by jid, canonicalJid, phone, and lid)
+    // Sync any persisted WA labels from device utama (matched by jid, canonicalJid, altJid, phone, and lid)
     const leadKeys = await resolveLeadChatKeys(rt.accountId, jid, phone);
-    labelRepo.syncLabelsForLead(rt.accountId, lead.id, Array.from(new Set([...leadKeys, canonicalJid])));
+    const allLeadKeys = Array.from(new Set([...leadKeys, canonicalJid, ...(altJid ? [altJid] : [])]));
+    labelRepo.syncLabelsForLead(rt.accountId, lead.id, allLeadKeys);
 
     const senderType = msg.key.fromMe ? "admin" : "customer";
     const savedMsg = messageRepo.create({
@@ -270,8 +273,17 @@ async function handleUpsertMessages(
       content: parsed.content,
     });
 
-    const updatedLead = leadRepo.findById(lead.id) ?? lead;
+    let updatedLead = leadRepo.findById(lead.id) ?? lead;
     const labels = labelRepo.getForLead(lead.id);
+    const acc = accountRepo.findById(rt.accountId);
+    const skipLabeled = acc ? acc.skip_labeled_leads !== 0 : true;
+    if (
+      skipLabeled &&
+      (labels.length > 0 || labelRepo.hasChatLabel(rt.accountId, allLeadKeys)) &&
+      (updatedLead.status === "ACTIVE" || updatedLead.status === "PENDING")
+    ) {
+      updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? updatedLead;
+    }
     ioRef.emit("chat:message", {
       accountId: rt.accountId,
       leadId: lead.id,
@@ -580,6 +592,34 @@ export async function startWhatsAppForAccount(
       void handleUpsertMessages(rt, event.messages);
     });
 
+    socket.ev.on("lid-mapping.update", ({ lid, pn }) => {
+      if (rt.sock !== socket) return;
+      const cleanLid = lid.replace(/:\d+@lid$/, "@lid");
+      const cleanPn = pn.replace(/:\d+@s\.whatsapp\.net$/, "@s.whatsapp.net");
+      const cleanPhone = extractPhoneFromJid(cleanPn);
+      const keys = Array.from(
+        new Set([lid, cleanLid, pn, cleanPn, cleanPhone].map((k) => k.trim()).filter(Boolean))
+      );
+      const lead = leadRepo.findByAccountAndAnyKey(rt.accountId, keys);
+      if (!lead) return;
+
+      labelRepo.syncLabelsForLead(rt.accountId, lead.id, keys);
+      const labels = labelRepo.getForLead(lead.id);
+      const acc = accountRepo.findById(rt.accountId);
+      const skipLabeled = acc ? acc.skip_labeled_leads !== 0 : true;
+      let updatedLead = lead;
+      if (
+        skipLabeled &&
+        labels.length > 0 &&
+        (lead.status === "ACTIVE" || lead.status === "PENDING")
+      ) {
+        updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? lead;
+      }
+      if (labels.length > 0 || updatedLead.status !== lead.status) {
+        io.emit("lead:updated", { accountId: rt.accountId, lead: { ...updatedLead, labels } });
+      }
+    });
+
     socket.ev.on("labels.edit", (label) => {
       labelRepo.upsert({
         accountId: rt.accountId,
@@ -597,6 +637,7 @@ export async function startWhatsAppForAccount(
 
     socket.ev.on("labels.association", ({ association, type }) => {
       if (association.type !== "label_jid") return;
+      rt.associationEventsCounter += 1;
       const snapshotBuffer = rt.pendingSnapshotBuffer;
       const isAttach = type === "add";
 
@@ -821,12 +862,13 @@ export async function syncLatestLabelsIncremental(
   }
 
   if (rt.incrementalSyncPromise) {
-    return rt.incrementalSyncPromise;
+    const res = await rt.incrementalSyncPromise;
+    if (!force || !res) return res;
   }
   if (!rt.hasSyncedLabelsSinceConnect && rt.lastSyncFailureMs > 0 && Date.now() - rt.lastSyncFailureMs < 25_000) {
     return false;
   }
-  if (rt.hasSyncedLabelsSinceConnect && Date.now() - rt.lastIncrementalSyncMs < (force ? 3000 : 10_000)) {
+  if (!force && rt.hasSyncedLabelsSinceConnect && Date.now() - rt.lastIncrementalSyncMs < 15_000) {
     return true;
   }
 
@@ -835,6 +877,7 @@ export async function syncLatestLabelsIncremental(
       ? (await rt.authKeys.get("app-state-sync-version", ["regular"]))?.regular
       : null;
     const needsFullSnapshot = !existingVersion;
+    const assocBefore = rt.associationEventsCounter;
     const buffer: Array<{ chatKeys: string[]; labelId: string }> = [];
     if (needsFullSnapshot) {
       rt.pendingSnapshotBuffer = buffer;
@@ -887,33 +930,36 @@ export async function syncLatestLabelsIncremental(
         }
       }
 
-      const acc = accountRepo.findById(accountId);
-      const skipLabeled = acc ? acc.skip_labeled_leads !== 0 : true;
-      const existingLeads = leadRepo.listByAccount(accountId);
-      for (const lead of existingLeads) {
-        const prevLabelKey = (lead.labels ?? [])
-          .map((l) => l.id)
-          .sort()
-          .join(",");
-        const chatKeys = await resolveLeadChatKeys(accountId, lead.jid, lead.phone);
-        labelRepo.syncLabelsForLead(accountId, lead.id, chatKeys);
-        const labels = labelRepo.getForLead(lead.id);
-        const nextLabelKey = labels
-          .map((l) => l.id)
-          .sort()
-          .join(",");
-        let updatedLead = lead;
-        let statusChanged = false;
-        if (
-          skipLabeled &&
-          labels.length > 0 &&
-          (lead.status === "ACTIVE" || lead.status === "PENDING")
-        ) {
-          updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? lead;
-          statusChanged = updatedLead.status !== lead.status;
-        }
-        if (ioRef && (prevLabelKey !== nextLabelKey || statusChanged)) {
-          ioRef.emit("lead:updated", { accountId, lead: { ...updatedLead, labels } });
+      const hasNewAssociations = rt.associationEventsCounter !== assocBefore;
+      if (needsFullSnapshot || hasNewAssociations || !rt.hasSyncedLabelsSinceConnect) {
+        const acc = accountRepo.findById(accountId);
+        const skipLabeled = acc ? acc.skip_labeled_leads !== 0 : true;
+        const existingLeads = leadRepo.listByAccount(accountId);
+        for (const lead of existingLeads) {
+          const prevLabelKey = (lead.labels ?? [])
+            .map((l) => l.id)
+            .sort()
+            .join(",");
+          const chatKeys = await resolveLeadChatKeys(accountId, lead.jid, lead.phone);
+          labelRepo.syncLabelsForLead(accountId, lead.id, chatKeys);
+          const labels = labelRepo.getForLead(lead.id);
+          const nextLabelKey = labels
+            .map((l) => l.id)
+            .sort()
+            .join(",");
+          let updatedLead = lead;
+          let statusChanged = false;
+          if (
+            skipLabeled &&
+            labels.length > 0 &&
+            (lead.status === "ACTIVE" || lead.status === "PENDING")
+          ) {
+            updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? lead;
+            statusChanged = updatedLead.status !== lead.status;
+          }
+          if (ioRef && (prevLabelKey !== nextLabelKey || statusChanged)) {
+            ioRef.emit("lead:updated", { accountId, lead: { ...updatedLead, labels } });
+          }
         }
       }
       rt.lastIncrementalSyncMs = Date.now();

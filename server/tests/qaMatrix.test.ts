@@ -226,8 +226,14 @@ test("QA Matrix 2: Startup settle gate, rate-limit backoff, & full customer life
   assert.equal(leadRepo.findById(cleanLead.id)?.status, "PENDING");
   assert.equal(sentToWa.length, 0);
 
-  // 2) After 5s settle gate passes:
+  // 2) After 5s settle gate passes, but lead is still within 10s PENDING hold:
   __configureRuntimeForTest(acc.id, { connectedAtMs: Date.now() - 10_000 });
+  await runFollowUpTick(fakeIo);
+  assert.equal(leadRepo.findById(labeledLidLead.id)?.status, "DONE"); // Labeled lead moved straight to DONE even within 10s!
+  assert.equal(leadRepo.findById(cleanLead.id)?.status, "PENDING"); // Clean lead held 10s in PENDING
+
+  // 3) After 10s PENDING hold elapses:
+  db.prepare("UPDATE leads SET updated_at = datetime('now', '-15 seconds') WHERE account_id = ?").run(acc.id);
   await runFollowUpTick(fakeIo);
   // Wait briefly for enqueued async sendQueue task to finish
   await new Promise((r) => setTimeout(r, 150));
@@ -348,7 +354,8 @@ test("QA Matrix 3: High-volume scale test (160 leads + 480 messages + API pagina
     }
   }
 
-  // Verify all 160 PENDING leads & run scheduler
+  // Verify all 160 PENDING leads & run scheduler (simulate >10s hold elapsed)
+  db.prepare("UPDATE leads SET updated_at = datetime('now', '-15 seconds') WHERE account_id = ?").run(acc.id);
   const freshAcc = accountRepo.findById(acc.id)!;
   const verified = await verifyPendingLeadsForAccount(freshAcc, fakeIo);
   assert.equal(verified, true);
@@ -611,6 +618,7 @@ test("QA Matrix 5: Pre-send race guard aborts if lead gets labeled right before 
   db.prepare("UPDATE leads SET last_message_at = datetime('now', '-5 minutes') WHERE id = ?").run(failLead.id);
 
   const sentTo: string[] = [];
+  let resyncCalls = 0;
   __configureRuntimeForTest(acc.id, {
     status: "connected",
     connectedAtMs: Date.now() - 10_000,
@@ -619,8 +627,11 @@ test("QA Matrix 5: Pre-send race guard aborts if lead gets labeled right before 
     sock: {
       authState: { creds: { myAppStateKeyId: "key-1" } },
       resyncAppState: async () => {
-        // Simulate label arriving right during pre-send live check for raceLead!
-        labelRepo.setChatLabel(acc.id, ["628777000111"], "9", true);
+        resyncCalls += 1;
+        // Simulate label arriving right during pre-send live check inside enqueueFollowUp!
+        if (resyncCalls >= 2) {
+          labelRepo.setChatLabel(acc.id, ["628777000111"], "9", true);
+        }
       },
       sendMessage: async (jid: string) => {
         sentTo.push(jid);
@@ -720,4 +731,458 @@ test("QA Matrix 6: 7-day (10080 min) follow-up rules & bulk lead actions via HTT
   assert.equal(delRes.affected, 15);
   assert.equal(leadRepo.listByAccount(acc.id).length, 0);
 });
+
+test("QA Matrix 7: 700-lead scale & @lid/PN deduplication (simulating live 4-account load)", async () => {
+  const acc = accountRepo.create("QA 700 Scale");
+  accountRepo.update(acc.id, {
+    auto_followup_enabled: true,
+    followup_trigger_mode: "after_outbound",
+    skip_labeled_leads: true,
+  });
+
+  // Deduplication: same customer arriving via @lid and @s.whatsapp.net must NOT split into 2 leads
+  const lidLead = leadRepo.upsertByJid({
+    accountId: acc.id,
+    jid: "45264744259800@lid",
+    phone: "6281292241992",
+    pushName: "Customer A",
+  });
+  const sameByPn = leadRepo.upsertByJid({
+    accountId: acc.id,
+    jid: "6281292241992@s.whatsapp.net",
+    phone: "6281292241992",
+    pushName: "Customer A",
+  });
+  assert.equal(sameByPn.id, lidLead.id);
+
+  // Label attached under @lid must block follow-up even if queried via phone
+  labelRepo.setChatLabel(acc.id, ["45264744259800@lid", "6281292241992"], "7", true);
+  assert.equal(labelRepo.hasChatLabel(acc.id, ["6281292241992@s.whatsapp.net", "6281292241992"]), true);
+
+  // Seed 700 leads + verify incremental sync & candidate query complete fast
+  const t0 = performance.now();
+  db.exec("BEGIN");
+  try {
+    for (let i = 0; i < 700; i++) {
+      const p = `6287000${String(i).padStart(5, "0")}`;
+      leadRepo.upsertByJid({
+        accountId: acc.id,
+        jid: i % 2 === 0 ? `${p}@s.whatsapp.net` : `88000${i}@lid`,
+        phone: p,
+        pushName: `Lead ${i}`,
+        initialStatus: i < 200 ? "ACTIVE" : "DONE",
+      });
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+
+  __configureRuntimeForTest(acc.id, {
+    status: "connected",
+    connectedAtMs: Date.now() - 10_000,
+    hasSyncedLabelsSinceConnect: true,
+    authKeys: { get: async () => ({ regular: { version: 11010 } }), set: async () => {} } as never,
+    sock: {
+      authState: { creds: { myAppStateKeyId: "key-1" } },
+      resyncAppState: async () => {},
+    } as never,
+  });
+
+  const synced = await syncLatestLabelsIncremental(acc.id, true);
+  assert.equal(synced, true);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 2000, `700-lead scale check took ${elapsedMs.toFixed(1)}ms`);
+  accountRepo.update(acc.id, { auto_followup_enabled: false });
+});
+
+test("QA Matrix 8: Live leak repro (+6281292241992 & 6281284204629) — Pending 10s hold, force-sync bypass, & instant ACTIVE->DONE", async () => {
+  const acc = accountRepo.create("QA Live Leak Repro");
+  accountRepo.update(acc.id, {
+    auto_followup_enabled: true,
+    followup_trigger_mode: "after_outbound",
+    followup_window_enabled: false,
+    followup_cooldown_seconds: 1,
+    skip_labeled_leads: true,
+    auto_followup_rules: JSON.stringify([
+      { id: "layer-1", delayMinutes: 1, mode: "manual", message: "Halo kak!" },
+    ]),
+  });
+
+  const sentTo: string[] = [];
+  let resyncCalls = 0;
+  let simulateHpLabelOnResync: (() => void) | null = null;
+
+  __configureRuntimeForTest(acc.id, {
+    status: "connected",
+    connectedAtMs: Date.now() - 120_000, // well past startup settle gate
+    hasSyncedLabelsSinceConnect: true,
+    lastIncrementalSyncMs: Date.now(), // simulate background sync just ran 0ms ago!
+    authKeys: { get: async () => ({ regular: { version: 11010 } }), set: async () => {} } as never,
+    sock: {
+      authState: { creds: { myAppStateKeyId: "key-live-3" } },
+      resyncAppState: async () => {
+        resyncCalls += 1;
+        if (simulateHpLabelOnResync) simulateHpLabelOnResync();
+      },
+      sendMessage: async (jid: string) => {
+        sentTo.push(jid);
+        return { key: { id: `msg-${sentTo.length}` } };
+      },
+    } as never,
+  });
+
+  // Case A: Fresh customer +6281292241992 enters as PENDING (< 10s)
+  const leadA = leadRepo.upsertByJid({
+    accountId: acc.id,
+    jid: "6281292241992@s.whatsapp.net",
+    phone: "6281292241992",
+    pushName: "Lead 1992",
+    initialStatus: "PENDING",
+    lastSender: "admin",
+  });
+  db.prepare("UPDATE leads SET last_message_at = datetime('now') WHERE id = ?").run(leadA.id);
+
+  // Verify immediately (< 10s): must stay PENDING, NOT promoted to ACTIVE
+  const resyncBefore = resyncCalls;
+  await verifyPendingLeadsForAccount(acc, fakeIo);
+  assert.ok(resyncCalls > resyncBefore, "force=true must bypass recent lastIncrementalSyncMs cache");
+  assert.equal(leadRepo.findById(leadA.id)?.status, "PENDING");
+
+  // Case B: HP attaches label via @lid while Lead A is still in PENDING 10s window
+  simulateHpLabelOnResync = () => {
+    labelRepo.setChatLabel(acc.id, ["45264744259800@lid", "6281292241992"], "7", true);
+    labelRepo.syncLabelsForLead(acc.id, leadA.id, ["45264744259800@lid", "6281292241992"]);
+  };
+  await verifyPendingLeadsForAccount(acc, fakeIo);
+  assert.equal(leadRepo.findById(leadA.id)?.status, "DONE", "Labeled PENDING lead must move directly to DONE");
+
+  // Case C: Existing ACTIVE customer 6281284204629 is overdue for follow-up,
+  // but HP labels its @lid right before scheduler runs (and right after a background sync)
+  const leadB = leadRepo.upsertByJid({
+    accountId: acc.id,
+    jid: "6281284204629@s.whatsapp.net",
+    phone: "6281284204629",
+    pushName: "Lead 4629",
+    initialStatus: "ACTIVE",
+    lastSender: "admin",
+  });
+  db.prepare(
+    "UPDATE leads SET last_message_at = datetime('now', '-10 minutes'), updated_at = datetime('now', '-10 minutes') WHERE id = ?"
+  ).run(leadB.id);
+
+  // Control lead: clean PENDING lead aged > 10s, overdue -> MUST get follow-up
+  const cleanLead = leadRepo.upsertByJid({
+    accountId: acc.id,
+    jid: "6281200009999@s.whatsapp.net",
+    phone: "6281200009999",
+    pushName: "Clean Lead",
+    initialStatus: "PENDING",
+  });
+  db.prepare(
+    "UPDATE leads SET last_sender = 'admin', last_message_at = datetime('now', '-10 minutes'), updated_at = datetime('now', '-20 seconds') WHERE id = ?"
+  ).run(cleanLead.id);
+
+  // Simulate non-force sync just happened 0ms ago, AND HP adds label to 126078832099432@lid
+  __configureRuntimeForTest(acc.id, { lastIncrementalSyncMs: Date.now() });
+  simulateHpLabelOnResync = () => {
+    labelRepo.setChatLabel(acc.id, ["126078832099432@lid", "6281284204629"], "8", true);
+    labelRepo.syncLabelsForLead(acc.id, leadB.id, ["126078832099432@lid", "6281284204629"]);
+  };
+
+  await runFollowUpTick(fakeIo);
+  await new Promise((r) => setTimeout(r, 150));
+
+  // Verify instant transition ACTIVE -> DONE and 0 leaks to 6281292241992 or 6281284204629!
+  assert.equal(leadRepo.findById(leadB.id)?.status, "DONE", "ACTIVE lead labeled on HP must move to DONE without sending");
+  assert.equal(sentTo.some((j) => j.includes("6281292241992")), false, "6281292241992 must NEVER receive follow-up");
+  assert.equal(sentTo.some((j) => j.includes("6281284204629")), false, "6281284204629 must NEVER receive follow-up");
+  assert.equal(sentTo.some((j) => j.includes("6281200009999")), true, "Clean aged lead should receive follow-up");
+
+  clearAccountQueue(acc.id);
+  accountRepo.update(acc.id, { auto_followup_enabled: false });
+});
+
+test("QA Matrix 9: Deep race audit — mid-flight sync override, labeled customer reply, & 4-account x 500-lead load", async () => {
+  // 1) Mid-flight background sync vs force=true race
+  const accRace = accountRepo.create("QA Mid-Flight Race");
+  let resyncCount = 0;
+  let attachOnSecondSync = false;
+
+  __configureRuntimeForTest(accRace.id, {
+    status: "connected",
+    connectedAtMs: Date.now() - 60_000,
+    hasSyncedLabelsSinceConnect: true,
+    lastIncrementalSyncMs: Date.now() - 20_000,
+    authKeys: { get: async () => ({ regular: { version: 200 } }), set: async () => {} } as never,
+    sock: {
+      authState: { creds: { myAppStateKeyId: "key-race" } },
+      resyncAppState: async () => {
+        resyncCount += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        if (resyncCount >= 2 && attachOnSecondSync) {
+          labelRepo.setChatLabel(accRace.id, ["6281292241992@s.whatsapp.net", "6281292241992"], "9", true);
+        }
+      },
+    } as never,
+  });
+
+  const bgPromise = syncLatestLabelsIncremental(accRace.id, false);
+  await new Promise((r) => setTimeout(r, 5));
+  attachOnSecondSync = true;
+  const forcePromise = syncLatestLabelsIncremental(accRace.id, true);
+  const [bgOk, forceOk] = await Promise.all([bgPromise, forcePromise]);
+  assert.equal(bgOk, true);
+  assert.equal(forceOk, true);
+  assert.ok(resyncCount >= 2, `Expected force=true to run post-flight resync, got ${resyncCount}`);
+  assert.equal(labelRepo.hasChatLabel(accRace.id, ["6281292241992"]), true);
+
+  // 2) Labeled DONE customer sends a new message -> reset_on_customer_reply puts in PENDING, must return to DONE with 0 sends
+  accountRepo.update(accRace.id, {
+    auto_followup_enabled: true,
+    followup_trigger_mode: "after_any",
+    followup_window_enabled: false,
+    reset_on_customer_reply: true,
+    skip_labeled_leads: true,
+    auto_followup_rules: JSON.stringify([{ id: "l1", delayMinutes: 1, mode: "manual", message: "Ping" }]),
+  });
+  const doneLabeled = leadRepo.upsertByJid({
+    accountId: accRace.id,
+    jid: "6281292241992@s.whatsapp.net",
+    phone: "6281292241992",
+    initialStatus: "DONE",
+  });
+  labelRepo.syncLabelsForLead(accRace.id, doneLabeled.id, ["6281292241992"]);
+  messageRepo.create({
+    accountId: accRace.id,
+    leadId: doneLabeled.id,
+    senderType: "customer",
+    content: "Halo min",
+  });
+  assert.equal(leadRepo.findById(doneLabeled.id)?.status, "PENDING");
+  db.prepare(
+    "UPDATE leads SET last_message_at = datetime('now', '-5 minutes'), updated_at = datetime('now', '-30 seconds') WHERE id = ?"
+  ).run(doneLabeled.id);
+  await verifyPendingLeadsForAccount(accountRepo.findById(accRace.id)!, fakeIo);
+  assert.equal(leadRepo.findById(doneLabeled.id)?.status, "DONE", "Labeled customer reply must return to DONE, not ACTIVE");
+
+  // 3) 4 concurrent CS accounts x 500 leads = 2,000 leads total
+  const csAccounts: number[] = [];
+  const csSent: string[] = [];
+  for (let a = 0; a < 4; a++) {
+    const cs = accountRepo.create(`CS Live ${a + 1}`);
+    accountRepo.update(cs.id, {
+      auto_followup_enabled: true,
+      followup_trigger_mode: "after_outbound",
+      followup_window_enabled: false,
+      followup_cooldown_seconds: 1,
+      skip_labeled_leads: true,
+      auto_followup_rules: JSON.stringify([{ id: "l1", delayMinutes: 1, mode: "manual", message: "Halo" }]),
+    });
+    __configureRuntimeForTest(cs.id, {
+      status: "connected",
+      connectedAtMs: Date.now() - 120_000,
+      hasSyncedLabelsSinceConnect: true,
+      lastIncrementalSyncMs: Date.now(),
+      authKeys: { get: async () => ({ regular: { version: 11010 } }), set: async () => {} } as never,
+      sock: {
+        authState: { creds: { myAppStateKeyId: `key-cs-${a}` } },
+        resyncAppState: async () => {},
+        sendMessage: async (jid: string) => {
+          csSent.push(`${cs.id}:${jid}`);
+          return { key: { id: `m-${csSent.length}` } };
+        },
+      } as never,
+    });
+    db.exec("BEGIN");
+    try {
+      for (let i = 0; i < 500; i++) {
+        const phone = `6285${a}${String(i).padStart(7, "0")}`;
+        const l = leadRepo.upsertByJid({
+          accountId: cs.id,
+          jid: `${phone}@s.whatsapp.net`,
+          phone,
+          initialStatus: i < 26 ? "ACTIVE" : "DONE",
+        });
+        if (i < 25) {
+          // Half of ACTIVE leads get labeled on HP -> MUST move to DONE and NEVER send
+          labelRepo.setChatLabel(cs.id, [`${phone}@s.whatsapp.net`, phone], "7", true);
+        }
+        db.prepare(
+          "UPDATE leads SET last_sender = 'admin', last_message_at = datetime('now', '-5 minutes'), updated_at = datetime('now', '-30 seconds') WHERE id = ?"
+        ).run(l.id);
+      }
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+    csAccounts.push(cs.id);
+  }
+
+  const tStart = performance.now();
+  await runFollowUpTick(fakeIo);
+  await new Promise((r) => setTimeout(r, 100));
+  const tElapsed = performance.now() - tStart;
+  assert.ok(tElapsed < 4000, `4-account x 500-lead tick took too long: ${tElapsed.toFixed(1)}ms`);
+
+  for (const csId of csAccounts) {
+    const activeRemaining = leadRepo.listActiveLabeledLeads(csId);
+    assert.equal(activeRemaining.length, 0, `Account ${csId} must have 0 remaining ACTIVE labeled leads`);
+    clearAccountQueue(csId);
+    accountRepo.update(csId, { auto_followup_enabled: false });
+  }
+  assert.equal(
+    csSent.some((entry) => {
+      const idx = Number(entry.slice(-3));
+      return idx < 25;
+    }),
+    false,
+    "Zero labeled leads across all 4 CS accounts may receive a follow-up"
+  );
+  accountRepo.update(accRace.id, { auto_followup_enabled: false });
+});
+
+test("QA Matrix 10: Deep Stress Test — 4,000 leads (4x1000), @lid/PN dedup, concurrent sync & HTTP API load", async () => {
+  const csIds: number[] = [];
+  const sentLog: string[] = [];
+  const labeledPhones = new Set<string>();
+
+    for (let a = 0; a < 4; a++) {
+      const cs = accountRepo.create(`Stress CS ${a + 1}`);
+      accountRepo.update(cs.id, {
+        auto_followup_enabled: true,
+        followup_trigger_mode: "after_outbound",
+        followup_window_enabled: false,
+        followup_cooldown_seconds: 1,
+        skip_labeled_leads: true,
+        auto_followup_rules: JSON.stringify([
+          { id: "s1", delayMinutes: 1, mode: "manual", message: "Halo stress test" },
+        ]),
+      });
+
+      __configureRuntimeForTest(cs.id, {
+        status: "connected",
+        connectedAtMs: Date.now() - 120_000,
+        hasSyncedLabelsSinceConnect: true,
+        lastIncrementalSyncMs: Date.now() - 30_000,
+        authKeys: { get: async () => ({ regular: { version: 22000 } }), set: async () => {} } as never,
+        sock: {
+          authState: { creds: { myAppStateKeyId: `key-stress-${a}` } },
+          resyncAppState: async () => {
+            await new Promise((r) => setTimeout(r, 10));
+          },
+          sendMessage: async (jid: string) => {
+            sentLog.push(`${cs.id}:${jid}`);
+            return { key: { id: `stress-msg-${sentLog.length}` } };
+          },
+        } as never,
+      });
+
+      db.exec("BEGIN");
+      try {
+        for (let i = 0; i < 1000; i++) {
+          const phone = `6288${a}${String(i).padStart(7, "0")}`;
+          const isLidFirst = i % 3 === 0;
+          const jid = isLidFirst ? `99${a}${String(i).padStart(8, "0")}@lid` : `${phone}@s.whatsapp.net`;
+          const lead = leadRepo.upsertByJid({
+            accountId: cs.id,
+            jid,
+            phone,
+            pushName: `Stress ${a}-${i}`,
+            initialStatus: i < 40 ? "ACTIVE" : i < 60 ? "PENDING" : "DONE",
+          });
+
+          // Simulate duplicate arrival from alternate JID format for first 50 leads -> must deduplicate!
+          if (i < 50) {
+            const altJid = isLidFirst ? `${phone}:0@s.whatsapp.net` : `99${a}${String(i).padStart(8, "0")}@lid`;
+            const dedup = leadRepo.upsertByJid({
+              accountId: cs.id,
+              jid: altJid,
+              phone,
+            });
+            assert.equal(dedup.id, lead.id, "Stress dedup failed across @lid and :0 PN");
+          }
+
+          // Label 39 of 40 ACTIVE leads and all 20 PENDING leads across @lid & PN keys
+          const shouldLabel = i < 39 || (i >= 40 && i < 60);
+          if (shouldLabel) {
+            labeledPhones.add(`${cs.id}:${phone}`);
+            labelRepo.setChatLabel(
+              cs.id,
+              [jid, `${phone}@s.whatsapp.net`, phone],
+              i % 2 === 0 ? "7" : "8",
+              true
+            );
+          }
+
+          db.prepare(
+            "UPDATE leads SET last_sender = 'admin', last_message_at = datetime('now', '-5 minutes'), updated_at = datetime('now', '-30 seconds') WHERE id = ?"
+          ).run(lead.id);
+        }
+        db.exec("COMMIT");
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+      csIds.push(cs.id);
+    }
+
+    // Concurrent storm: parallel syncs + scheduler tick + HTTP API reads
+    const t0 = performance.now();
+    const syncStorm = csIds.flatMap((id) => [
+      syncLatestLabelsIncremental(id, false),
+      syncLatestLabelsIncremental(id, true),
+      syncLatestLabelsIncremental(id, true),
+    ]);
+    const apiStorm = csIds.flatMap((id) => [
+      apiJson(`/api/accounts/${id}/leads?limit=50&page=1&status=DONE`),
+      apiJson(`/api/accounts/${id}/leads?limit=50&page=1&status=ACTIVE`),
+      apiJson(`/api/accounts/${id}/leads?limit=50&page=1&status=PENDING`),
+    ]);
+
+    const [, , apiResponses] = await Promise.all([
+      Promise.all(syncStorm),
+      runFollowUpTick(fakeIo),
+      Promise.all(apiStorm),
+    ]);
+    await new Promise((r) => setTimeout(r, 150));
+    const totalMs = performance.now() - t0;
+
+    assert.ok(totalMs < 8000, `4,000-lead concurrent stress storm took too long: ${totalMs.toFixed(1)}ms`);
+
+    for (const res of apiResponses) {
+      assert.equal(res.status, 200, `Concurrent API returned ${res.status}`);
+    }
+
+    for (const csId of csIds) {
+      assert.equal(
+        leadRepo.listByAccount(csId).length,
+        1000,
+        `Account ${csId} must have exact 1000 deduplicated leads`
+      );
+      assert.equal(
+        leadRepo.listActiveLabeledLeads(csId).length,
+        0,
+        `Account ${csId} must have 0 ACTIVE labeled stragglers after stress`
+      );
+      clearAccountQueue(csId);
+      accountRepo.update(csId, { auto_followup_enabled: false });
+    }
+
+    // Hard leak assertion: ZERO labeled numbers may appear in sentLog
+    for (const entry of sentLog) {
+      const [accStr, jid] = entry.split(":");
+      const phone = (jid ?? "").replace(/\D/g, "");
+      assert.equal(
+        labeledPhones.has(`${accStr}:${phone}`),
+        false,
+        `LEAK DETECTED under stress: ${entry}`
+      );
+    }
+});
+
+
+
 

@@ -198,6 +198,8 @@ test("labeled lead via :0 PN or @lid is moved to DONE and never enters ACTIVE", 
   // For this unit test, mark labels already synced so verifyPendingLeadsForAccount doesn't clear mocked store,
   // OR verify with mocked resyncAppState that keeps version:
   __configureRuntimeForTest(acc.id, { hasSyncedLabelsSinceConnect: true });
+  // Age cleanLead past the 10s PENDING_HOLD_MS verification window before running verification
+  db.prepare("UPDATE leads SET updated_at = datetime('now', '-15 seconds') WHERE id = ?").run(cleanLead.id);
   // Ensure verifyPendingLeadsForAccount still checks labels cleanly even if we test syncLatestLabelsIncremental=false vs true
   // Wait: verifyPendingLeadsForAccount calls syncLatestLabelsIncremental(acc.id, true) when pendingLeads.length > 0!
   // Let's seed labelRepo via resyncAppState simulation or test getForLead directly:

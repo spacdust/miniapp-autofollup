@@ -301,10 +301,13 @@ export const leadRepo = {
     initialStatus?: LeadStatus;
   }): Lead {
     const db = getDb();
-    const existing = this.findByAccountAndJid(input.accountId, input.jid);
+    const cleanPhone = input.phone.replace(/\D/g, "");
+    const existing =
+      this.findByAccountAndJid(input.accountId, input.jid) ??
+      (cleanPhone.length >= 9 ? this.findByAccountAndPhone(input.accountId, cleanPhone) : undefined);
     if (existing) {
       const nextPush = input.pushName?.trim() || existing.push_name;
-      const nextPhone = input.phone || existing.phone;
+      const nextPhone = cleanPhone || existing.phone;
       db.prepare(
         `UPDATE leads
          SET push_name = ?, phone = ?, updated_at = datetime('now')
@@ -418,6 +421,31 @@ export const leadRepo = {
            AND l.last_message_at >= datetime('now', '-14 days')
            ${senderFilter}
            ${labelFilter}`
+      )
+      .all(accountId) as unknown as Lead[];
+  },
+
+  listActiveLabeledLeads(accountId: number): Lead[] {
+    return getDb()
+      .prepare(
+        `SELECT l.*
+         FROM leads l
+         WHERE l.account_id = ?
+           AND l.status = 'ACTIVE'
+           AND (
+             EXISTS (
+               SELECT 1 FROM lead_labels ll
+               LEFT JOIN wa_labels wl ON wl.account_id = ll.account_id AND wl.id = ll.label_id
+               WHERE ll.lead_id = l.id AND (wl.deleted IS NULL OR wl.deleted = 0)
+             )
+             OR EXISTS (
+               SELECT 1 FROM wa_chat_labels wcl
+               LEFT JOIN wa_labels wl2 ON wl2.account_id = wcl.account_id AND wl2.id = wcl.label_id
+               WHERE wcl.account_id = l.account_id
+                 AND wcl.chat_key IN (l.jid, l.phone)
+                 AND (wl2.deleted IS NULL OR wl2.deleted = 0)
+             )
+           )`
       )
       .all(accountId) as unknown as Lead[];
   },
