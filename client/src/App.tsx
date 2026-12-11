@@ -37,14 +37,9 @@ import type {
 
 type SubTabId = "overview" | "queue" | "chats" | "rules" | "activity" | "settings";
 
-function parseHashRoute():
-  | { mode: "account"; accountId: number }
-  | { mode: "global-ai" }
-  | { mode: "activity-logs" }
-  | null {
+function parseHashRoute(): { mode: "account"; accountId: number } | { mode: "global-ai" } | null {
   const h = window.location.hash.replace(/^#\/?/, "");
   if (h === "global-ai") return { mode: "global-ai" };
-  if (h === "activity-logs") return { mode: "activity-logs" };
   const match = /^account\/(\d+)$/.exec(h);
   if (match) return { mode: "account", accountId: Number(match[1]) };
   return null;
@@ -53,7 +48,7 @@ function parseHashRoute():
 export function App() {
   const [accounts, setAccounts] = useState<AccountListItem[]>([]);
   const [route, setRoute] = useState<
-    { mode: "account"; accountId: number } | { mode: "global-ai" } | { mode: "activity-logs" }
+    { mode: "account"; accountId: number } | { mode: "global-ai" }
   >(() => parseHashRoute() ?? { mode: "account", accountId: 1 });
   const [subTab, setSubTab] = useState<SubTabId>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -102,12 +97,6 @@ export function App() {
   const navigateToGlobalAi = useCallback(() => {
     window.location.hash = "#/global-ai";
     setRoute({ mode: "global-ai" });
-    setMobileMenuOpen(false);
-  }, []);
-
-  const navigateToActivityLogs = useCallback(() => {
-    window.location.hash = "#/activity-logs";
-    setRoute({ mode: "activity-logs" });
     setMobileMenuOpen(false);
   }, []);
 
@@ -505,29 +494,6 @@ export function App() {
             </span>
           )}
         </button>
-        <button
-          type="button"
-          onClick={navigateToActivityLogs}
-          className={`btn-tactile mt-1 flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-            route.mode === "activity-logs"
-              ? "bg-zinc-900 text-white shadow-xs"
-              : "text-zinc-700 hover:bg-zinc-100"
-          }`}
-        >
-          <span className="flex items-center gap-2">
-            <Activity className="h-4 w-4" />
-            Activity Log
-          </span>
-          <span
-            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-              route.mode === "activity-logs"
-                ? "bg-white/15 text-white"
-                : "bg-emerald-50 text-emerald-700"
-            }`}
-          >
-            JSON
-          </span>
-        </button>
       </div>
     </div>
   );
@@ -541,11 +507,7 @@ export function App() {
             <Zap className="h-4 w-4" />
           </div>
           <span className="text-sm font-bold text-zinc-900">
-            {route.mode === "global-ai"
-              ? "Pengaturan AI Global"
-              : route.mode === "activity-logs"
-                ? "Activity Log"
-                : activeAccount?.name || "AutoFollowUp"}
+            {route.mode === "global-ai" ? "Pengaturan AI Global" : activeAccount?.name || "AutoFollowUp"}
           </span>
         </div>
         <button
@@ -589,22 +551,6 @@ export function App() {
             <main className="mx-auto w-full max-w-5xl flex-1 p-5 sm:p-6">
               <div key="global-ai" className="animate-tab-enter">
                 <GlobalAiPage onNotify={notify} />
-              </div>
-            </main>
-          </>
-        ) : route.mode === "activity-logs" ? (
-          <>
-            <header className="border-b border-zinc-200/80 bg-white px-6 py-4">
-              <h2 className="text-lg font-bold tracking-tight text-zinc-900">
-                Activity Log & Audit Perubahan
-              </h2>
-              <p className="mt-0.5 text-xs text-zinc-500">
-                Rekaman lengkap setiap perubahan aturan, pengaturan, label WA, status kontak, dan aksi bot (disimpan ke file JSON eksternal).
-              </p>
-            </header>
-            <main className="mx-auto w-full max-w-6xl flex-1 p-5 sm:p-6">
-              <div key="activity-logs" className="animate-tab-enter">
-                <ActivityLogPage accounts={accounts} onNotify={notify} />
               </div>
             </main>
           </>
