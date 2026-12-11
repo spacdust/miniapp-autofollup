@@ -738,6 +738,9 @@ export async function startWhatsAppForAccount(
 
         if (!lead) return;
 
+        const prevLabels = labelRepo.getForLead(lead.id);
+        const hadLabelBefore = prevLabels.some((l) => l.id === association.labelId);
+
         if (isAttach) {
           labelRepo.attachToLead(rt.accountId, lead.id, association.labelId);
         } else {
@@ -756,18 +759,28 @@ export async function startWhatsAppForAccount(
           updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? lead;
         }
         io.emit("lead:updated", { accountId: rt.accountId, lead: { ...updatedLead, labels } });
-        recordActivity({
-          category: "label",
-          action: isAttach ? "label.attach" : "label.detach",
-          actor: "wa",
-          accountId: rt.accountId,
-          accountName: acc?.name,
-          leadId: lead.id,
-          phone: lead.phone,
-          summary: `${isAttach ? "Label dipasang" : "Label dilepas"} pada ${lead.phone}${updatedLead.status !== lead.status ? ` (${lead.status} → ${updatedLead.status})` : ""}`,
-          before: { status: lead.status },
-          after: { status: updatedLead.status, labelId: association.labelId, labels: labels.map((l) => l.name) },
-        });
+
+        const labelChanged = isAttach ? !hadLabelBefore : hadLabelBefore;
+        const statusChanged = updatedLead.status !== lead.status;
+        if (labelChanged || statusChanged) {
+          const targetLabelName =
+            labels.find((l) => l.id === association.labelId)?.name ??
+            prevLabels.find((l) => l.id === association.labelId)?.name ??
+            association.labelId;
+          recordActivity({
+            category: "label",
+            action: isAttach ? "label.attach" : "label.detach",
+            actor: "wa",
+            accountId: rt.accountId,
+            accountName: acc?.name,
+            leadId: lead.id,
+            phone: lead.phone,
+            summary: `${isAttach ? `Label "${targetLabelName}" dipasang` : `Label "${targetLabelName}" dilepas`} pada ${lead.phone}${statusChanged ? ` (${lead.status} → ${updatedLead.status})` : ""}`,
+            before: { status: lead.status, labels: prevLabels.map((l) => l.name) },
+            after: { status: updatedLead.status, labels: labels.map((l) => l.name) },
+            meta: { associationType: association.type, labelId: association.labelId, chatId },
+          });
+        }
       })().finally(() => {
         rt.pendingAssociationTasks.delete(task);
       });
