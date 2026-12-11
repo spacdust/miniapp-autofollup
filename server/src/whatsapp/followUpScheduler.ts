@@ -12,6 +12,7 @@ import {
   type Lead,
 } from "../database/repositories.js";
 import { generateFollowUpMessage } from "../llm/followUpAi.js";
+import { recordActivity } from "../utils/activityLog.js";
 import { logger } from "../utils/logger.js";
 import {
   getWaConnectedAt,
@@ -184,6 +185,17 @@ export async function sendFollowUpToLead(
     });
     io.emit("lead:updated", { accountId: lead.account_id, lead: updatedLead });
     io.emit("followup:log", { accountId: lead.account_id, log });
+    recordActivity({
+      category: "followup",
+      action: "followup.sent",
+      actor: "bot",
+      accountId: lead.account_id,
+      accountName: acc?.name,
+      leadId: lead.id,
+      phone: lead.phone,
+      summary: `Bot mengirim follow-up layer ${step + 1} (${rule.mode}) ke ${lead.phone}`,
+      after: { status: updatedLead.status, step: updatedLead.followup_step, mode: rule.mode },
+    });
 
     logger.info(
       {
@@ -208,6 +220,16 @@ export async function sendFollowUpToLead(
       errorMessage: errMsg,
     });
     io.emit("followup:log", { accountId: lead.account_id, log });
+    recordActivity({
+      category: "followup",
+      action: "followup.failed",
+      actor: "bot",
+      accountId: lead.account_id,
+      leadId: lead.id,
+      phone: lead.phone,
+      summary: `Gagal mengirim follow-up layer ${step + 1} ke ${lead.phone}: ${errMsg}`,
+      meta: { error: errMsg, layer: step + 1 },
+    });
     logger.warn(
       { err, accountId: lead.account_id, leadId: lead.id, layer: step + 1 },
       "Failed to send auto follow-up"
@@ -244,10 +266,23 @@ export async function verifyPendingLeadsForAccount(
 
   if (skipLabeled) {
     for (const labeledLead of leadRepo.listActiveLabeledLeads(account.id)) {
+      const lbls = labelRepo.getForLead(labeledLead.id);
       const doneLead = leadRepo.setStatus(labeledLead.id, "DONE") ?? labeledLead;
       io.emit("lead:updated", {
         accountId: account.id,
-        lead: { ...doneLead, labels: labelRepo.getForLead(labeledLead.id) },
+        lead: { ...doneLead, labels: lbls },
+      });
+      recordActivity({
+        category: "label",
+        action: "lead.active_to_done_labeled",
+        actor: "bot",
+        accountId: account.id,
+        accountName: account.name,
+        leadId: labeledLead.id,
+        phone: labeledLead.phone,
+        summary: `Kontak ${labeledLead.phone} dipindah ACTIVE → DONE (terdeteksi label WA)`,
+        before: { status: "ACTIVE" },
+        after: { status: "DONE", labels: lbls.map((l) => l.name) },
       });
     }
   }
@@ -261,10 +296,23 @@ export async function verifyPendingLeadsForAccount(
       labelRepo.hasChatLabel(account.id, chatKeys);
 
     if (skipLabeled && hasLabel) {
+      const lbls = labelRepo.getForLead(lead.id);
       const updated = leadRepo.setStatus(lead.id, "DONE") ?? lead;
       io.emit("lead:updated", {
         accountId: account.id,
-        lead: { ...updated, labels: labelRepo.getForLead(lead.id) },
+        lead: { ...updated, labels: lbls },
+      });
+      recordActivity({
+        category: "label",
+        action: "lead.pending_to_done_labeled",
+        actor: "bot",
+        accountId: account.id,
+        accountName: account.name,
+        leadId: lead.id,
+        phone: lead.phone,
+        summary: `Kontak ${lead.phone} dipindah PENDING → DONE (terdeteksi label WA)`,
+        before: { status: "PENDING" },
+        after: { status: "DONE", labels: lbls.map((l) => l.name) },
       });
       continue;
     }
@@ -280,6 +328,18 @@ export async function verifyPendingLeadsForAccount(
     io.emit("lead:updated", {
       accountId: account.id,
       lead: { ...updated, labels: labelRepo.getForLead(lead.id) },
+    });
+    recordActivity({
+      category: "lead",
+      action: "lead.pending_to_active",
+      actor: "bot",
+      accountId: account.id,
+      accountName: account.name,
+      leadId: lead.id,
+      phone: lead.phone,
+      summary: `Kontak ${lead.phone} lolos verifikasi Pending → Aktif`,
+      before: { status: "PENDING" },
+      after: { status: "ACTIVE" },
     });
   }
 
@@ -307,10 +367,23 @@ async function processAccountTick(account: Account, io: SocketIOServer): Promise
   const candidates = leadRepo.listFollowUpCandidates(account.id, triggerMode, skipLabeled);
   if (skipLabeled) {
     for (const labeledLead of leadRepo.listActiveLabeledLeads(account.id)) {
+      const lbls = labelRepo.getForLead(labeledLead.id);
       const doneLead = leadRepo.setStatus(labeledLead.id, "DONE") ?? labeledLead;
       io.emit("lead:updated", {
         accountId: account.id,
-        lead: { ...doneLead, labels: labelRepo.getForLead(labeledLead.id) },
+        lead: { ...doneLead, labels: lbls },
+      });
+      recordActivity({
+        category: "label",
+        action: "lead.active_to_done_labeled",
+        actor: "bot",
+        accountId: account.id,
+        accountName: account.name,
+        leadId: labeledLead.id,
+        phone: labeledLead.phone,
+        summary: `Kontak ${labeledLead.phone} dipindah ACTIVE → DONE (terdeteksi label WA)`,
+        before: { status: "ACTIVE" },
+        after: { status: "DONE", labels: lbls.map((l) => l.name) },
       });
     }
   }
@@ -351,10 +424,23 @@ async function processAccountTick(account: Account, io: SocketIOServer): Promise
             labelRepo.getForLead(freshLead.id).length > 0 ||
             labelRepo.hasChatLabel(freshAcc.id, chatKeys);
           if (hasLabel) {
+            const lbls = labelRepo.getForLead(freshLead.id);
             const doneLead = leadRepo.setStatus(freshLead.id, "DONE") ?? freshLead;
             io.emit("lead:updated", {
               accountId: freshAcc.id,
-              lead: { ...doneLead, labels: labelRepo.getForLead(freshLead.id) },
+              lead: { ...doneLead, labels: lbls },
+            });
+            recordActivity({
+              category: "followup",
+              action: "followup.aborted_labeled",
+              actor: "bot",
+              accountId: freshAcc.id,
+              accountName: freshAcc.name,
+              leadId: freshLead.id,
+              phone: freshLead.phone,
+              summary: `Follow-up ke ${freshLead.phone} dibatalkan pra-kirim: terdeteksi label WA → DONE`,
+              before: { status: "ACTIVE" },
+              after: { status: "DONE", labels: lbls.map((l) => l.name) },
             });
             return;
           }

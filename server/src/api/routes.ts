@@ -17,6 +17,12 @@ import {
   generateFollowUpMessage,
   hasLlmConfigured,
 } from "../llm/followUpAi.js";
+import {
+  clearActivityLogs,
+  queryActivityLogs,
+  recordActivity,
+  setActivityIo,
+} from "../utils/activityLog.js";
 import { normalizePhoneToJid } from "../utils/phone.js";
 import {
   destroyAccountRuntime,
@@ -43,6 +49,7 @@ function maskApiKey(key: string): string {
 
 export function createApiRouter(io: SocketIOServer): Router {
   const router = Router();
+  setActivityIo(io);
 
   router.get("/health", (_req: Request, res: Response) => {
     res.json({
@@ -85,6 +92,14 @@ export function createApiRouter(io: SocketIOServer): Router {
     fs.mkdirSync(uploadsDir, { recursive: true });
     fs.writeFileSync(path.join(uploadsDir, storedName), buffer);
 
+    recordActivity({
+      category: "system",
+      action: "upload.image",
+      actor: "admin",
+      summary: `Upload gambar follow-up: ${storedName} (${Math.round(buffer.length / 1024)} KB)`,
+      after: { imageUrl: `/api/uploads/${storedName}`, sizeBytes: buffer.length },
+    });
+
     res.json({ imageUrl: `/api/uploads/${storedName}` });
   });
 
@@ -123,7 +138,22 @@ export function createApiRouter(io: SocketIOServer): Router {
       updates.ai_queue_cooldown_ms = String(ms);
     }
     if (Object.keys(updates).length > 0) {
+      const prev = settingsRepo.getAll();
       settingsRepo.setMany(updates);
+      const maskedBefore: Record<string, string> = {};
+      const maskedAfter: Record<string, string> = {};
+      for (const k of Object.keys(updates)) {
+        maskedBefore[k] = k === "llm_api_key" ? maskApiKey(prev[k] ?? "") : (prev[k] ?? "");
+        maskedAfter[k] = k === "llm_api_key" ? maskApiKey(updates[k]) : updates[k];
+      }
+      recordActivity({
+        category: "ai",
+        action: "settings.global_update",
+        actor: "admin",
+        summary: `Pengaturan AI Global diperbarui (${Object.keys(updates).join(", ")})`,
+        before: maskedBefore,
+        after: maskedAfter,
+      });
     }
     io.emit("global:updated", {});
     const all = settingsRepo.getAll();
@@ -294,6 +324,14 @@ export function createApiRouter(io: SocketIOServer): Router {
     io.emit("global:updated", {});
     io.emit("account:updated", {});
 
+    recordActivity({
+      category: "settings",
+      action: "settings.restore",
+      actor: "admin",
+      summary: `Restore backup konfigurasi selesai (${restoredAccounts} akun dipulihkan)`,
+      after: { restoredAccounts },
+    });
+
     const all = settingsRepo.getAll();
     res.json({
       ok: true,
@@ -337,6 +375,15 @@ export function createApiRouter(io: SocketIOServer): Router {
     const account = accountRepo.create(name ?? "Nomor Baru", copyFromAccountId);
     void startWhatsAppForAccount(account.id, io);
     io.emit("account:updated", { account });
+    recordActivity({
+      category: "account",
+      action: "account.create",
+      actor: "admin",
+      accountId: account.id,
+      accountName: account.name,
+      summary: `Nomor CS baru ditambahkan: ${account.name}`,
+      after: { name: account.name, copyFromAccountId: copyFromAccountId ?? null },
+    });
     res.status(201).json({ account, wa: getWaState(account.id) });
   });
 
@@ -370,6 +417,15 @@ export function createApiRouter(io: SocketIOServer): Router {
     });
 
     io.emit("account:updated", { account: updated });
+    recordActivity({
+      category: "settings",
+      action: "account.copy_from",
+      actor: "admin",
+      accountId: target.id,
+      accountName: target.name,
+      summary: `Pengaturan & aturan disalin dari "${source.name}" ke "${target.name}"`,
+      meta: { sourceAccountId: source.id, sourceAccountName: source.name },
+    });
     res.json({ account: updated });
   });
 
@@ -429,6 +485,47 @@ export function createApiRouter(io: SocketIOServer): Router {
     });
 
     io.emit("account:updated", { account: updated });
+    if (updated) {
+      const changedBefore: Record<string, unknown> = {};
+      const changedAfter: Record<string, unknown> = {};
+      const trackKeys = [
+        "name",
+        "cs_name",
+        "auto_followup_enabled",
+        "followup_trigger_mode",
+        "followup_window_enabled",
+        "followup_send_start",
+        "followup_send_end",
+        "followup_cooldown_seconds",
+        "reset_on_customer_reply",
+        "auto_done_after_last_layer",
+        "skip_labeled_leads",
+        "auto_followup_rules",
+        "business_context",
+      ] as const;
+      for (const k of trackKeys) {
+        if (existing[k] !== updated[k]) {
+          changedBefore[k] = existing[k];
+          changedAfter[k] = updated[k];
+        }
+      }
+      const changedList = Object.keys(changedAfter);
+      if (changedList.length > 0) {
+        const onlyRules = changedList.length === 1 && changedList[0] === "auto_followup_rules";
+        recordActivity({
+          category: onlyRules ? "rules" : "settings",
+          action: onlyRules ? "rules.update" : "account.update",
+          actor: "admin",
+          accountId: updated.id,
+          accountName: updated.name,
+          summary: onlyRules
+            ? `Aturan follow-up "${updated.name}" diperbarui (${parseFollowUpRules(updated.auto_followup_rules).length} layer)`
+            : `Pengaturan "${updated.name}" diubah (${changedList.join(", ")})`,
+          before: changedBefore,
+          after: changedAfter,
+        });
+      }
+    }
     if (updated?.auto_followup_enabled) {
       void runFollowUpTick(io);
     }
@@ -442,7 +539,8 @@ export function createApiRouter(io: SocketIOServer): Router {
       res.status(400).json({ error: "Minimal harus ada 1 nomor di aplikasi" });
       return;
     }
-    if (!accountRepo.findById(accountId)) {
+    const targetAcc = accountRepo.findById(accountId);
+    if (!targetAcc) {
       res.status(404).json({ error: "Akun tidak ditemukan" });
       return;
     }
@@ -450,41 +548,87 @@ export function createApiRouter(io: SocketIOServer): Router {
     await destroyAccountRuntime(accountId);
     accountRepo.deleteById(accountId);
     io.emit("account:deleted", { accountId });
+    recordActivity({
+      category: "account",
+      action: "account.delete",
+      actor: "admin",
+      accountId,
+      accountName: targetAcc.name,
+      summary: `Nomor CS "${targetAcc.name}" dihapus`,
+      before: { id: targetAcc.id, name: targetAcc.name },
+    });
     res.json({ ok: true });
   });
 
   // --- Per-Account WhatsApp ---
   router.post("/accounts/:accountId/wa/connect", async (req: Request, res: Response) => {
     const accountId = Number(req.params.accountId);
-    if (!accountRepo.findById(accountId)) {
+    const acc = accountRepo.findById(accountId);
+    if (!acc) {
       res.status(404).json({ error: "Akun tidak ditemukan" });
       return;
     }
     await startWhatsAppForAccount(accountId, io);
+    recordActivity({
+      category: "wa",
+      action: "wa.connect_request",
+      actor: "admin",
+      accountId,
+      accountName: acc.name,
+      summary: `Koneksi WhatsApp diminta untuk "${acc.name}"`,
+    });
     res.json(getWaState(accountId));
   });
 
   router.post("/accounts/:accountId/wa/disconnect", async (req: Request, res: Response) => {
     const accountId = Number(req.params.accountId);
+    const acc = accountRepo.findById(accountId);
     await disconnectWhatsApp(accountId);
+    recordActivity({
+      category: "wa",
+      action: "wa.disconnect",
+      actor: "admin",
+      accountId,
+      accountName: acc?.name,
+      summary: `WhatsApp "${acc?.name ?? accountId}" diputuskan oleh admin`,
+    });
     res.json(getWaState(accountId));
   });
 
   router.post("/accounts/:accountId/wa/reset", async (req: Request, res: Response) => {
     const accountId = Number(req.params.accountId);
-    if (!accountRepo.findById(accountId)) {
+    const acc = accountRepo.findById(accountId);
+    if (!acc) {
       res.status(404).json({ error: "Akun tidak ditemukan" });
       return;
     }
     await resetWhatsAppSession(accountId, io);
+    recordActivity({
+      category: "wa",
+      action: "wa.reset_session",
+      actor: "admin",
+      accountId,
+      accountName: acc.name,
+      summary: `Sesi WhatsApp "${acc.name}" di-reset untuk scan ulang`,
+    });
     res.json(getWaState(accountId));
   });
 
   router.post("/accounts/:accountId/wa/pairing-code", async (req: Request, res: Response) => {
     const accountId = Number(req.params.accountId);
+    const acc = accountRepo.findById(accountId);
     const { phone } = (req.body ?? {}) as { phone?: string };
     try {
       const result = await requestWhatsAppPairingCode(accountId, String(phone ?? ""), io);
+      recordActivity({
+        category: "wa",
+        action: "wa.pairing_code",
+        actor: "admin",
+        accountId,
+        accountName: acc?.name,
+        phone: result.phone,
+        summary: `Pairing code WA diminta untuk "${acc?.name ?? accountId}" (${result.phone})`,
+      });
       res.json({ ok: true, ...result, state: getWaState(accountId) });
     } catch (err) {
       res.status(400).json({
@@ -495,13 +639,32 @@ export function createApiRouter(io: SocketIOServer): Router {
 
   router.post("/accounts/:accountId/wa/sync-labels", async (req: Request, res: Response) => {
     const accountId = Number(req.params.accountId);
+    const acc = accountRepo.findById(accountId);
     try {
       await syncAccountWaLabels(accountId);
+      const labels = labelRepo.listActiveByAccount(accountId);
+      recordActivity({
+        category: "label",
+        action: "wa.sync_labels",
+        actor: "admin",
+        accountId,
+        accountName: acc?.name,
+        summary: `Sinkronisasi label WA manual selesai untuk "${acc?.name ?? accountId}" (${labels.length} label aktif)`,
+        after: { labelCount: labels.length },
+      });
       res.json({
         ok: true,
-        labels: labelRepo.listActiveByAccount(accountId),
+        labels,
       });
     } catch (err) {
+      recordActivity({
+        category: "label",
+        action: "wa.sync_labels_failed",
+        actor: "admin",
+        accountId,
+        accountName: acc?.name,
+        summary: `Sinkronisasi label WA manual gagal pada "${acc?.name ?? accountId}": ${err instanceof Error ? err.message : String(err)}`,
+      });
       res.status(400).json({
         error: err instanceof Error ? err.message : "Gagal sinkronisasi label WA",
       });
@@ -577,7 +740,19 @@ export function createApiRouter(io: SocketIOServer): Router {
       leadRepo.setCustomName(lead.id, name.trim());
     }
     const fresh = leadRepo.findById(lead.id) ?? lead;
+    const acc = accountRepo.findById(accountId);
     io.emit("lead:updated", { accountId, lead: fresh });
+    recordActivity({
+      category: "lead",
+      action: "lead.create",
+      actor: "admin",
+      accountId,
+      accountName: acc?.name,
+      leadId: fresh.id,
+      phone: fresh.phone,
+      summary: `Kontak manual ditambahkan: ${fresh.custom_name || fresh.push_name || fresh.phone} (${fresh.phone})`,
+      after: { status: fresh.status, phone: fresh.phone, name: fresh.custom_name || fresh.push_name },
+    });
     res.status(201).json({ lead: fresh });
   });
 
@@ -605,7 +780,30 @@ export function createApiRouter(io: SocketIOServer): Router {
     if (body.custom_name !== undefined) leadRepo.setCustomName(leadId, body.custom_name);
 
     const updated = leadRepo.findById(leadId)!;
+    const acc = accountRepo.findById(accountId);
     io.emit("lead:updated", { accountId, lead: updated });
+    recordActivity({
+      category: "lead",
+      action: "lead.update",
+      actor: "admin",
+      accountId,
+      accountName: acc?.name,
+      leadId: updated.id,
+      phone: updated.phone,
+      summary: `Kontak ${updated.phone} diubah (${Object.keys(body).join(", ")})`,
+      before: {
+        status: existing.status,
+        is_paused: existing.is_paused,
+        followup_step: existing.followup_step,
+        custom_name: existing.custom_name,
+      },
+      after: {
+        status: updated.status,
+        is_paused: updated.is_paused,
+        followup_step: updated.followup_step,
+        custom_name: updated.custom_name,
+      },
+    });
     res.json({ lead: updated });
   });
 
@@ -616,6 +814,18 @@ export function createApiRouter(io: SocketIOServer): Router {
     if (existing && existing.account_id === accountId) {
       leadRepo.deleteById(leadId);
       io.emit("lead:deleted", { accountId, leadId });
+      const acc = accountRepo.findById(accountId);
+      recordActivity({
+        category: "lead",
+        action: "lead.delete",
+        actor: "admin",
+        accountId,
+        accountName: acc?.name,
+        leadId,
+        phone: existing.phone,
+        summary: `Kontak ${existing.phone} dihapus dari "${acc?.name ?? accountId}"`,
+        before: { status: existing.status, phone: existing.phone },
+      });
     }
     res.json({ ok: true });
   });
@@ -649,7 +859,17 @@ export function createApiRouter(io: SocketIOServer): Router {
       leadIds.map(Number),
       action as "pause" | "resume" | "done" | "activate" | "reset" | "delete"
     );
+    const acc = accountRepo.findById(accountId);
     io.emit("account:updated", { accountId });
+    recordActivity({
+      category: "lead",
+      action: `lead.bulk_${action}`,
+      actor: "admin",
+      accountId,
+      accountName: acc?.name,
+      summary: `Aksi massal "${action}" pada ${affected} kontak di "${acc?.name ?? accountId}"`,
+      meta: { action, requestedCount: leadIds.length, affected },
+    });
     res.json({ ok: true, affected });
   });
 
@@ -693,8 +913,20 @@ export function createApiRouter(io: SocketIOServer): Router {
         content: text,
       });
       const updatedLead = leadRepo.findById(leadId) ?? lead;
+      const acc = accountRepo.findById(accountId);
       io.emit("chat:message", { accountId, leadId, message: savedMsg });
       io.emit("lead:updated", { accountId, lead: updatedLead });
+      recordActivity({
+        category: "lead",
+        action: "lead.send_manual_message",
+        actor: "admin",
+        accountId,
+        accountName: acc?.name,
+        leadId,
+        phone: updatedLead.phone,
+        summary: `Admin mengirim pesan manual ke ${updatedLead.phone}`,
+        after: { preview: text.slice(0, 120) },
+      });
       res.json({ message: savedMsg, lead: updatedLead });
     } catch (err) {
       res.status(500).json({
@@ -726,6 +958,16 @@ export function createApiRouter(io: SocketIOServer): Router {
     const step = Math.min(lead.followup_step ?? 0, rules.length - 1);
     const rule = rules[step];
     await sendFollowUpToLead(lead, step, rule, io);
+    recordActivity({
+      category: "followup",
+      action: "followup.manual_trigger",
+      actor: "admin",
+      accountId,
+      accountName: account.name,
+      leadId,
+      phone: lead.phone,
+      summary: `Follow-up manual layer ${step + 1} dipicu untuk ${lead.phone}`,
+    });
     res.json({ ok: true, lead: leadRepo.findById(leadId) });
   });
 
@@ -763,6 +1005,32 @@ export function createApiRouter(io: SocketIOServer): Router {
         error: err instanceof Error ? err.message : "Gagal generate preview AI",
       });
     }
+  });
+
+  // --- External JSON Activity Logs ---
+  router.get("/activity-logs", (req: Request, res: Response) => {
+    const accountIdRaw = req.query.accountId ? Number(req.query.accountId) : undefined;
+    const result = queryActivityLogs({
+      accountId:
+        accountIdRaw !== undefined && !Number.isNaN(accountIdRaw) ? accountIdRaw : undefined,
+      category: typeof req.query.category === "string" ? req.query.category : undefined,
+      actor: typeof req.query.actor === "string" ? req.query.actor : undefined,
+      search: typeof req.query.search === "string" ? req.query.search : undefined,
+      dateFrom: typeof req.query.dateFrom === "string" ? req.query.dateFrom : undefined,
+      dateTo: typeof req.query.dateTo === "string" ? req.query.dateTo : undefined,
+      page: req.query.page ? Number(req.query.page) : 1,
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+    });
+    res.json(result);
+  });
+
+  router.delete("/activity-logs", async (req: Request, res: Response) => {
+    const accountIdRaw = req.query.accountId ? Number(req.query.accountId) : undefined;
+    const accountId =
+      accountIdRaw !== undefined && !Number.isNaN(accountIdRaw) ? accountIdRaw : undefined;
+    const acc = accountId !== undefined ? accountRepo.findById(accountId) : undefined;
+    await clearActivityLogs(accountId, acc?.name);
+    res.json({ ok: true });
   });
 
   return router;

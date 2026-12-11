@@ -2,6 +2,7 @@ import type {
   Account,
   AccountListItem,
   AccountOverview,
+  ActivityLogResponse,
   FollowUpLog,
   GlobalAiSettings,
   Lead,
@@ -168,4 +169,32 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ dataUrl, fileName }),
     }),
+
+  getActivityLogs: (params?: {
+    accountId?: number;
+    category?: string;
+    actor?: string;
+    search?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    page?: number;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.accountId !== undefined) qs.set("accountId", String(params.accountId));
+    if (params?.category && params.category !== "all") qs.set("category", params.category);
+    if (params?.actor && params.actor !== "all") qs.set("actor", params.actor);
+    if (params?.search) qs.set("search", params.search);
+    if (params?.dateFrom) qs.set("dateFrom", params.dateFrom);
+    if (params?.dateTo) qs.set("dateTo", params.dateTo);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return request<ActivityLogResponse>(`/api/activity-logs${q ? `?${q}` : ""}`);
+  },
+  clearActivityLogs: (accountId?: number) =>
+    request<{ ok: boolean }>(
+      `/api/activity-logs${accountId !== undefined ? `?accountId=${accountId}` : ""}`,
+      { method: "DELETE" }
+    ),
 };

@@ -152,3 +152,45 @@ export interface GlobalAiSettings {
   has_llm_key: boolean;
   aiQueueLength: number;
 }
+
+export type ActivityCategory =
+  | "account"
+  | "settings"
+  | "rules"
+  | "wa"
+  | "label"
+  | "lead"
+  | "followup"
+  | "ai"
+  | "system";
+
+export type ActivityActor = "admin" | "bot" | "wa" | "system";
+
+export interface ActivityLogEntry {
+  id: string;
+  timestamp: string;
+  category: ActivityCategory;
+  action: string;
+  actor: ActivityActor;
+  accountId?: number;
+  accountName?: string;
+  leadId?: number;
+  phone?: string;
+  summary: string;
+  before?: unknown;
+  after?: unknown;
+  meta?: Record<string, unknown>;
+}
+
+export interface ActivityLogResponse {
+  logs: ActivityLogEntry[];
+  total: number;
+  page: number;
+  totalPages: number;
+  stats: {
+    totalStored: number;
+    byCategory: Record<string, number>;
+    byActor: Record<string, number>;
+    filePath: string;
+  };
+}

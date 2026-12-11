@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 (globalThis as { React?: typeof React }).React = React;
 import { LeadAvatar } from "../src/components/LeadAvatar.js";
+import { ActivityLogPage } from "../src/pages/ActivityLogPage.js";
 import { ChatsLogsTab } from "../src/pages/ChatsLogsTab.js";
 import { DashboardTab } from "../src/pages/DashboardTab.js";
 import { GlobalAiPage } from "../src/pages/GlobalAiPage.js";
@@ -331,6 +332,80 @@ test("Frontend 5: API client service calls pairing-code and handles errors", asy
     assert.equal(res.pairingCode, "ABCD1234");
     assert.equal(calls[0]?.url, "/api/accounts/3/wa/pairing-code");
     assert.equal(calls[0]?.method, "POST");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Frontend 6: ActivityLogPage renders summary cards, filters, and API client queries activity-logs", async () => {
+  const html = renderToStaticMarkup(
+    React.createElement(ActivityLogPage, {
+      accounts: [
+        {
+          ...makeSampleAccount(),
+          wa: { accountId: 1, status: "connected", qr: null, phone: "628111", name: "CS Anin" },
+          stats: {
+            sentToday: 0,
+            failedToday: 0,
+            totalSent: 0,
+            repliedCount: 0,
+            unrepliedCount: 0,
+            responseRate: 0,
+            customersFollowedUp: 0,
+            customersReplied: 0,
+            customersUnreplied: 0,
+            customerResponseRate: 0,
+            avgReplyMinutes: null,
+            byLayer: [],
+            byMode: {
+              manual: { sent: 0, replied: 0, responseRate: 0 },
+              ai: { sent: 0, replied: 0, responseRate: 0 },
+            },
+            totalLeads: 0,
+            activeCount: 0,
+          },
+        },
+      ],
+      onNotify: () => {},
+    })
+  );
+
+  assert.match(html, /Total Aktivitas \(JSON\)/);
+  assert.match(html, /Aksi Admin/);
+  assert.match(html, /Aksi Bot Follow-Up/);
+  assert.match(html, /Event WhatsApp &amp; Label/);
+  assert.match(html, /Export JSON/);
+
+  const isolatedHtml = renderToStaticMarkup(
+    React.createElement(ActivityLogPage, {
+      accounts: [],
+      lockedAccountId: 3,
+      onNotify: () => {},
+    })
+  );
+  assert.match(isolatedHtml, /Terisolasi: account-3\.json/);
+
+  const originalFetch = globalThis.fetch;
+  try {
+    let calledUrl = "";
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calledUrl = String(input);
+      return new Response(
+        JSON.stringify({
+          logs: [],
+          total: 0,
+          page: 1,
+          totalPages: 1,
+          stats: { totalStored: 0, byCategory: {}, byActor: {}, filePath: "activity-logs.json" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+    await api.getActivityLogs({ category: "rules", actor: "admin", search: "layer" });
+    assert.match(calledUrl, /\/api\/activity-logs\?/);
+    assert.match(calledUrl, /category=rules/);
+    assert.match(calledUrl, /actor=admin/);
+    assert.match(calledUrl, /search=layer/);
   } finally {
     globalThis.fetch = originalFetch;
   }

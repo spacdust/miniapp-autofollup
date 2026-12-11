@@ -16,6 +16,7 @@ import pino from "pino";
 import type { Server as SocketIOServer } from "socket.io";
 import { env } from "../config/env.js";
 import { accountRepo, labelRepo, leadRepo, messageRepo } from "../database/repositories.js";
+import { recordActivity } from "../utils/activityLog.js";
 import { logger } from "../utils/logger.js";
 import { extractPhoneFromJid, isPrivateUserJid } from "../utils/phone.js";
 import { clearAccountQueue } from "./sendQueue.js";
@@ -286,6 +287,22 @@ async function handleUpsertMessages(
     ) {
       updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? updatedLead;
     }
+    if (updatedLead.status !== lead.status || !lead.last_message_at) {
+      recordActivity({
+        category: "lead",
+        action: !lead.last_message_at ? "lead.wa_incoming_new" : "lead.wa_status_change",
+        actor: "wa",
+        accountId: rt.accountId,
+        accountName: acc?.name,
+        leadId: updatedLead.id,
+        phone: updatedLead.phone,
+        summary: !lead.last_message_at
+          ? `Kontak baru dari WhatsApp (${senderType === "admin" ? "balasan HP" : "pesan masuk"}): ${updatedLead.phone} → ${updatedLead.status}`
+          : `Status ${updatedLead.phone} berubah dari ${lead.status} → ${updatedLead.status} via WhatsApp (${senderType === "admin" ? "HP utama" : "pelanggan"})`,
+        before: { status: lead.status, step: lead.followup_step },
+        after: { status: updatedLead.status, step: updatedLead.followup_step, labels: labels.map((l) => l.name) },
+      });
+    }
     ioRef.emit("chat:message", {
       accountId: rt.accountId,
       leadId: lead.id,
@@ -521,6 +538,17 @@ export async function startWhatsAppForAccount(
           { accountId, phone: rt.state.phone, name: rt.state.name, movedToPending },
           "WhatsApp connected"
         );
+        const connAcc = accountRepo.findById(accountId);
+        recordActivity({
+          category: "wa",
+          action: "wa.connected",
+          actor: "wa",
+          accountId,
+          accountName: connAcc?.name,
+          phone: rt.state.phone ?? undefined,
+          summary: `WhatsApp "${connAcc?.name ?? accountId}" terhubung (${rt.state.phone ?? "-"})`,
+          meta: { movedToPending },
+        });
         // Always sync latest labels from main device on connect before allowing follow-ups
         void syncLatestLabelsIncremental(accountId, true).catch((err) => {
           logger.debug({ err, accountId }, "Initial label sync failed");
@@ -619,6 +647,20 @@ export async function startWhatsAppForAccount(
       }
       if (labels.length > 0 || updatedLead.status !== lead.status) {
         io.emit("lead:updated", { accountId: rt.accountId, lead: { ...updatedLead, labels } });
+        if (updatedLead.status !== lead.status) {
+          recordActivity({
+            category: "label",
+            action: "lead.lid_mapping_done",
+            actor: "wa",
+            accountId: rt.accountId,
+            accountName: acc?.name,
+            leadId: updatedLead.id,
+            phone: updatedLead.phone,
+            summary: `LID mapping terdeteksi: ${updatedLead.phone} dipindah ${lead.status} → ${updatedLead.status}`,
+            before: { status: lead.status },
+            after: { status: updatedLead.status, labels: labels.map((l) => l.name) },
+          });
+        }
       }
     });
 
@@ -634,6 +676,15 @@ export async function startWhatsAppForAccount(
       io.emit("labels:updated", {
         accountId: rt.accountId,
         labels: labelRepo.listActiveByAccount(rt.accountId),
+      });
+      const lblAcc = accountRepo.findById(rt.accountId);
+      recordActivity({
+        category: "label",
+        action: label.deleted ? "label.deleted" : "label.synced",
+        actor: "wa",
+        accountId: rt.accountId,
+        accountName: lblAcc?.name,
+        summary: `Label WA "${label.name}" (${label.id}) ${label.deleted ? "dihapus" : "disinkronkan"}`,
       });
     });
 
@@ -705,6 +756,18 @@ export async function startWhatsAppForAccount(
           updatedLead = leadRepo.setStatus(lead.id, "DONE") ?? lead;
         }
         io.emit("lead:updated", { accountId: rt.accountId, lead: { ...updatedLead, labels } });
+        recordActivity({
+          category: "label",
+          action: isAttach ? "label.attach" : "label.detach",
+          actor: "wa",
+          accountId: rt.accountId,
+          accountName: acc?.name,
+          leadId: lead.id,
+          phone: lead.phone,
+          summary: `${isAttach ? "Label dipasang" : "Label dilepas"} pada ${lead.phone}${updatedLead.status !== lead.status ? ` (${lead.status} → ${updatedLead.status})` : ""}`,
+          before: { status: lead.status },
+          after: { status: updatedLead.status, labelId: association.labelId, labels: labels.map((l) => l.name) },
+        });
       })().finally(() => {
         rt.pendingAssociationTasks.delete(task);
       });

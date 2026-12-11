@@ -7,6 +7,7 @@ import { Server as SocketIOServer } from "socket.io";
 import { createApiRouter } from "./api/routes.js";
 import { env } from "./config/env.js";
 import { initDb } from "./database/db.js";
+import { recordActivity, setActivityIo } from "./utils/activityLog.js";
 import { logger } from "./utils/logger.js";
 import { getAllWaStates, startAllAccounts } from "./whatsapp/client.js";
 import { startFollowUpScheduler } from "./whatsapp/followUpScheduler.js";
@@ -53,6 +54,13 @@ async function bootstrap(): Promise<void> {
   });
 
   app.use("/api", createApiRouter(io));
+  setActivityIo(io);
+  recordActivity({
+    category: "system",
+    action: "server.start",
+    actor: "system",
+    summary: `Server AutoFollowUp dijalankan pada port ${env.port}`,
+  });
 
   const clientDist = path.join(env.rootDir, "client", "dist");
   if (fs.existsSync(clientDist)) {

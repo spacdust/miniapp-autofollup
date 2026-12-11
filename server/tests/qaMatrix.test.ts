@@ -1183,6 +1183,81 @@ test("QA Matrix 10: Deep Stress Test — 4,000 leads (4x1000), @lid/PN dedup, co
     }
 });
 
+test("QA Matrix 11: External JSON Activity Log — tracks all changes with diffs, filters, & non-blocking flush", async () => {
+  const { flushActivityLogs, getActivityLogFilePath } = await import("../src/utils/activityLog.js");
+
+  // 1) Create account + update rules + update global AI key (must mask key!) + bulk lead action
+  const { status: cSt, data: cData } = await apiJson<{ account: { id: number; name: string } }>(
+    "/api/accounts",
+    { method: "POST", body: JSON.stringify({ name: "QA Activity Account" }) }
+  );
+  assert.equal(cSt, 201);
+  const accId = cData.account.id;
+
+  await apiJson(`/api/accounts/${accId}`, {
+    method: "PUT",
+    body: JSON.stringify({
+      auto_followup_rules: [{ id: "r1", delayMinutes: 15, mode: "manual", message: "Tes log" }],
+    }),
+  });
+
+  await apiJson("/api/settings/global", {
+    method: "PUT",
+    body: JSON.stringify({ llm_api_key: "sk-secret-activity-key-9999" }),
+  });
+
+  const l = leadRepo.upsertByJid({
+    accountId: accId,
+    jid: "6281999111222@s.whatsapp.net",
+    phone: "6281999111222",
+    initialStatus: "ACTIVE",
+  });
+  await apiJson(`/api/accounts/${accId}/leads/${l.id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status: "DONE", is_paused: true }),
+  });
+
+  await flushActivityLogs();
+
+  // Verify external per-account JSON file exists separately from global.json & SQLite!
+  const accLogFile = getActivityLogFilePath(accId);
+  const globalLogFile = getActivityLogFilePath();
+  assert.notEqual(accLogFile, globalLogFile);
+  assert.equal(fs.existsSync(accLogFile), true);
+  assert.equal(fs.existsSync(globalLogFile), true);
+  const rawAccDisk = fs.readFileSync(accLogFile, "utf8");
+  const rawGlobalDisk = fs.readFileSync(globalLogFile, "utf8");
+  assert.equal(rawGlobalDisk.includes("sk-secret-activity-key-9999"), false, "Raw API key must never be logged!");
+  const parsedAcc = JSON.parse(rawAccDisk) as Array<{ action: string; accountId?: number }>;
+  assert.ok(parsedAcc.length >= 3);
+  assert.equal(parsedAcc.every((item) => item.accountId === accId), true, "Per-account JSON must stay strictly isolated");
+
+  // Verify HTTP query filtering
+  const { status: qSt, data: qRes } = await apiJson<{
+    logs: Array<{ action: string; before?: unknown; after?: unknown }>;
+    total: number;
+    stats: { filePath: string };
+  }>(`/api/activity-logs?accountId=${accId}&category=rules`);
+  assert.equal(qSt, 200);
+  assert.ok(qRes.total >= 1);
+  assert.equal(qRes.logs[0]?.action, "rules.update");
+  assert.ok(qRes.logs[0]?.after !== undefined);
+
+  const { data: leadQ } = await apiJson<{
+    logs: Array<{ action: string; before?: { status?: string }; after?: { status?: string } }>;
+  }>(`/api/activity-logs?accountId=${accId}&category=lead&search=6281999111222`);
+  assert.ok(leadQ.logs.some((x) => x.action === "lead.update" && x.after?.status === "DONE"));
+
+  // Clearing account-scoped log must NOT wipe global.json
+  await apiJson(`/api/activity-logs?accountId=${accId}`, { method: "DELETE" });
+  const globalAfterClear = JSON.parse(fs.readFileSync(globalLogFile, "utf8")) as unknown[];
+  assert.ok(globalAfterClear.length >= 1, "Clearing one account log must preserve global/other logs");
+
+  // Cleanup check
+  await apiJson(`/api/accounts/${accId}`, { method: "DELETE" });
+});
+
+
 
 
 
