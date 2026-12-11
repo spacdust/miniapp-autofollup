@@ -665,6 +665,9 @@ export async function startWhatsAppForAccount(
     });
 
     socket.ev.on("labels.edit", (label) => {
+      const prevLabel = labelRepo
+        .listActiveByAccount(rt.accountId)
+        .find((l) => l.id === label.id);
       labelRepo.upsert({
         accountId: rt.accountId,
         id: label.id,
@@ -677,15 +680,22 @@ export async function startWhatsAppForAccount(
         accountId: rt.accountId,
         labels: labelRepo.listActiveByAccount(rt.accountId),
       });
-      const lblAcc = accountRepo.findById(rt.accountId);
-      recordActivity({
-        category: "label",
-        action: label.deleted ? "label.deleted" : "label.synced",
-        actor: "wa",
-        accountId: rt.accountId,
-        accountName: lblAcc?.name,
-        summary: `Label WA "${label.name}" (${label.id}) ${label.deleted ? "dihapus" : "disinkronkan"}`,
-      });
+      const changed =
+        !prevLabel ||
+        prevLabel.name !== label.name ||
+        prevLabel.color !== (label.color ?? 0) ||
+        Boolean(label.deleted);
+      if (!rt.pendingSnapshotBuffer && changed) {
+        const lblAcc = accountRepo.findById(rt.accountId);
+        recordActivity({
+          category: "label",
+          action: label.deleted ? "label.deleted" : "label.synced",
+          actor: "wa",
+          accountId: rt.accountId,
+          accountName: lblAcc?.name,
+          summary: `Label WA "${label.name}" (${label.id}) ${label.deleted ? "dihapus" : "disinkronkan"}`,
+        });
+      }
     });
 
     socket.ev.on("labels.association", ({ association, type }) => {
